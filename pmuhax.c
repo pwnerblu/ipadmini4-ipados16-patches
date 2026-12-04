@@ -23,14 +23,31 @@
  *  - The plist-side (IONameMatch pmu,d2186→pmu,d2207) and all byte/word
  *    signatures are unchanged; they matched both 16.0b2 and 16.1.
  *
+ * D2207 GPIO register encoding ([8])
+ * ----------------------------------
+ * The [5] mapper only fixes *which* register a PMU GPIO lives in.  The
+ * D2186 code that drives it still uses the D2186 bit layout, which is wrong
+ * on the D2207 and breaks WLAN reg_on (PMU GPIO 3) and BT power_enable
+ * (PMU GPIO 2).  [8] rewrites 8 instructions so both paths match the
+ * 15.8.8 AppleD2207PMU:
+ *  - _setGPIOFunction (drives reg_on/power_enable): keep mask 0x05 -> 0x1d
+ *    (stop clearing D2207 pin config bits 3-4), mode-2 bit 0x10 -> 0x40.
+ *  - set-output-level: level is "reg >= 0x60" instead of bit 7; the write
+ *    is (cfg & 0x1f) | 0x60 for high / cfg & 0x1f for low instead of
+ *    (cfg & 7) | 0x80 / cfg & 7.
+ * The 42-byte stride-2 bulk GPIO read/write is NOT converted: it is only
+ * used for gpio-*-defaults device tree properties (absent on J96) and at
+ * shutdown.
+ *
  * Usage:
  *   cc -O2 -Wall -Wextra -o pmupatch_d2207 pmupatch_d2207.c
- *   ./pmupatch_d2207 [-n] [-k] [-K] [-B] [-v] in.raw [out.raw]
+ *   ./pmupatch_d2207 [-n] [-k] [-K] [-B] [-G] [-v] in.raw [out.raw]
  *
  *   -n  dry run
  *   -k  keep RTC/watchdog personalities (default)
  *   -K  disable RTC/watchdog personalities
  *   -B  skip 5V boost trampoline
+ *   -G  skip D2207 GPIO register encoding patch
  *   -v  verbose
  */
 
@@ -120,6 +137,41 @@ static const uint32_t D2207_GPIO_CAVE[9] = {
     0xd65f03c0u
 };
 #define GPIO_CAVE_WORDS 9
+
+/*
+ * D2207 GPIO register encoding.  Each block is a unique run of words inside
+ * AppleD2186PMU __TEXT_EXEC; only the listed indices change.  Branches in
+ * the blocks are PC-relative within the function, so they are stable.
+ */
+typedef struct { int idx; uint32_t old, new_; const char *what; } insn_patch_t;
+
+/* set-output-level: from "ldrsb w8,[sp,#0xf]" through "cmp w22,#2". */
+static const uint32_t SIG_GPIO_OUT[14] = {
+    0x39c03fe8u, 0x7100011fu, 0x1a98b709u, 0x6b16013fu, 0x540000c1u,
+    0x52800017u, 0x14000020u, 0x52805857u, 0x72bc0017u, 0x1400001fu,
+    0x12000909u, 0x12800feau, 0x3300090au, 0x71000adfu
+};
+static const insn_patch_t GPIO_OUT_PATCH[] = {
+    {  0, 0x39c03fe8u, 0x39403fe8u, "ldrsb w8 -> ldrb w8"              },
+    {  1, 0x7100011fu, 0x7101811fu, "cmp w8,#0 -> cmp w8,#0x60"        },
+    {  2, 0x1a98b709u, 0x1a982709u, "cinc ge -> cinc lo"               },
+    { 10, 0x12000909u, 0x12001109u, "and #7 -> and #0x1f"              },
+    { 11, 0x12800feau, 0x52800c0au, "mov w10,#-0x80 -> mov w10,#0x60"  },
+    { 12, 0x3300090au, 0x3300110au, "bfxil #0,#3 -> bfxil #0,#5"       },
+};
+
+/* _setGPIOFunction: from "mov w9,#5" through the mode-2 strb. */
+static const uint32_t SIG_GPIO_CFG[12] = {
+    0x528000a9u, 0x0a090108u, 0x39003fe8u, 0x34000137u, 0x71000affu,
+    0x540000a0u, 0x710006ffu, 0x54000141u, 0x321f0108u, 0x14000002u,
+    0x321c0108u, 0x39003fe8u
+};
+static const insn_patch_t GPIO_CFG_PATCH[] = {
+    {  0, 0x528000a9u, 0x528003a9u, "mov w9,#5 -> mov w9,#0x1d"        },
+    { 10, 0x321c0108u, 0x321a0108u, "orr #0x10 -> orr #0x40"           },
+};
+
+#define NELEM(a) (sizeof(a)/sizeof((a)[0]))
 
 /*
  * Boost trampoline context: 7 words read from (patch_point - 20).
@@ -215,6 +267,36 @@ static size_t count_words(const uint8_t *buf, size_t len,
         }
     }
     return n;
+}
+
+/*
+ * Locate an instruction block in [lo, lo+len) either in its original form or
+ * with `patches` already applied.  Each form must be unique.  Returns 1 if
+ * already patched, 0 if it still needs patching; *at gets the file offset.
+ */
+static int find_insn_block(const uint8_t *buf, size_t lo, size_t len,
+                           const uint32_t *sig, size_t nw,
+                           const insn_patch_t *patches, size_t np,
+                           const char *name, size_t *at)
+{
+    uint32_t done_sig[32];
+    if (nw > 32) die("internal: signature too long");
+    memcpy(done_sig, sig, 4*nw);
+    for (size_t i = 0; i < np; i++) {
+        if (sig[patches[i].idx] != patches[i].old)
+            die("internal: patch table disagrees with signature");
+        done_sig[patches[i].idx] = patches[i].new_;
+    }
+
+    size_t a_old = 0, a_new = 0;
+    size_t n_old = count_words(buf + lo, len, sig, nw, &a_old);
+    size_t n_new = count_words(buf + lo, len, done_sig, nw, &a_new);
+
+    if (n_old == 1 && n_new == 0) { *at = lo + a_old; return 0; }
+    if (n_old == 0 && n_new == 1) { *at = lo + a_new; return 1; }
+    fprintf(stderr, "error: %s block: original x%zu, patched x%zu "
+            "(expected exactly one); refusing\n", name, n_old, n_new);
+    exit(1);
 }
 
 /* ── plist helpers ──────────────────────────────────────────────────────── */
@@ -440,23 +522,64 @@ static int find_d2186_text_exec(const uint8_t *buf, size_t bufsz,
     return 0;
 }
 
+/*
+ * __TEXT_EXEC of the kext whose prelink entry is ent[0..elen): reads
+ * _PrelinkExecutableLoadAddr from inside that entry only, then walks the
+ * embedded Mach-O.  Used by [8]; the cave placement above keeps its own
+ * historical lookup so already-patched kernels stay byte-compatible.
+ */
+static int entry_text_exec(const uint8_t *buf, size_t bufsz,
+                           const char *ent, size_t elen,
+                           uint64_t *va_out, uint64_t *sz_out)
+{
+    static const char LA_KEY[] = "<key>_PrelinkExecutableLoadAddr</key>";
+    const char *p = find_str(ent, elen, LA_KEY);
+    if (!p) return 0;
+    p += strlen(LA_KEY);
+    const char *gt = memchr(p, '>', (size_t)(ent + elen - p));
+    if (!gt) return 0;
+    char *endp;
+    uint64_t la = strtoull(gt + 1, &endp, 0);
+    if (endp == gt + 1) return 0;
+
+    uint64_t fo = kva_to_foff(la);
+    if (fo == UINT64_MAX || fo + 32 > bufsz) return 0;
+    const uint8_t *k = buf + fo;
+    uint32_t magic, ncmds; memcpy(&magic, k, 4); memcpy(&ncmds, k+16, 4);
+    if (magic != MH_MAGIC_64) return 0;
+    size_t off = 32;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        uint32_t cmd, csz;
+        if (fo + off + 8 > bufsz) return 0;
+        memcpy(&cmd, k+off, 4); memcpy(&csz, k+off+4, 4);
+        if (csz < 8 || fo + off + csz > bufsz) return 0;
+        if (cmd == LC_SEGMENT_64 && !strncmp((const char*)k+off+8, "__TEXT_EXEC", 16)) {
+            memcpy(va_out, k+off+24, 8); memcpy(sz_out, k+off+32, 8);
+            return 1;
+        }
+        off += csz;
+    }
+    return 0;
+}
+
 /* ── main ──────────────────────────────────────────────────────────────── */
 
 int main(int argc, char **argv)
 {
-    int dry=0, keep_rtc=1, no_boost=0, ai=1;
+    int dry=0, keep_rtc=1, no_boost=0, no_gpioenc=0, ai=1;
 
     while (ai<argc && argv[ai][0]=='-' && argv[ai][1]) {
         if      (!strcmp(argv[ai],"-n")) dry=1;
         else if (!strcmp(argv[ai],"-k")) keep_rtc=1;
         else if (!strcmp(argv[ai],"-K")) keep_rtc=0;
         else if (!strcmp(argv[ai],"-B")) no_boost=1;
+        else if (!strcmp(argv[ai],"-G")) no_gpioenc=1;
         else if (!strcmp(argv[ai],"-v")) verbose=1;
         else { fprintf(stderr,"unknown option %s\n",argv[ai]); return 2; }
         ai++;
     }
     if (argc-ai<1||argc-ai>2) {
-        fprintf(stderr,"usage: %s [-n] [-k] [-K] [-B] [-v] in.raw [out.raw]\n",
+        fprintf(stderr,"usage: %s [-n] [-k] [-K] [-B] [-G] [-v] in.raw [out.raw]\n",
                 argv[0]); return 2;
     }
 
@@ -530,6 +653,30 @@ int main(int argc, char **argv)
     uint64_t d2_text_foff = kva_to_foff(d2_text_va);
     if (d2_text_foff==UINT64_MAX)
         die("Cannot map AppleD2186PMU TEXT_EXEC VA to file offset");
+
+    /* ---- D2207 GPIO register encoding blocks (inside D2186 code only) ---- */
+    size_t gout_at=0, gcfg_at=0, gx_foff=0, gx_sz=0;
+    int gout_done=0, gcfg_done=0;
+    if (!no_gpioenc) {
+        uint64_t gx_va=0, gx_vsz=0;
+        if (!entry_text_exec(buf,(size_t)fsz,ent,elen,&gx_va,&gx_vsz))
+            die("cannot locate AppleD2186PMU __TEXT_EXEC from its prelink entry");
+        uint64_t fo=kva_to_foff(gx_va);
+        if (fo==UINT64_MAX||fo+gx_vsz>(uint64_t)fsz)
+            die("AppleD2186PMU __TEXT_EXEC outside file");
+        gx_foff=(size_t)fo; gx_sz=(size_t)gx_vsz;
+        printf("[*] [8] AppleD2186PMU __TEXT_EXEC VA=0x%llx size=0x%llx\n",
+               (unsigned long long)gx_va,(unsigned long long)gx_vsz);
+        gout_done = find_insn_block(buf,gx_foff,gx_sz,
+                                    SIG_GPIO_OUT,NELEM(SIG_GPIO_OUT),
+                                    GPIO_OUT_PATCH,NELEM(GPIO_OUT_PATCH),
+                                    "GPIO set-output",&gout_at);
+        gcfg_done = find_insn_block(buf,gx_foff,gx_sz,
+                                    SIG_GPIO_CFG,NELEM(SIG_GPIO_CFG),
+                                    GPIO_CFG_PATCH,NELEM(GPIO_CFG_PATCH),
+                                    "_setGPIOFunction",&gcfg_at);
+    }
+    int gpioenc_done = no_gpioenc || (gout_done && gcfg_done);
 
     /* ---- Code / data signatures ---- */
     size_t tab_at=0, msk_at=0, gpio_at=0;
@@ -616,6 +763,27 @@ int main(int argc, char **argv)
     uint64_t bc_va = plk_vm + (bc - plk_fo);
     uint64_t gc_va = plk_vm + (gc - plk_fo);
 
+    /*
+     * Already-patched kernel: the D2186 mapper signature is gone, so find the
+     * site by what [5] left there: "b <GPIO cave>" followed by 5 nops.
+     */
+    if (n_gpio == 0) {
+        size_t hits = 0;
+        for (size_t p = plk_fo; p + 24 <= plk_fo + 0x4000000 && p + 24 <= (size_t)fsz; p += 4) {
+            uint32_t w = rd32(buf + p);
+            if ((w & 0xfc000000u) != 0x14000000u) continue;
+            int nops = 1;
+            for (int i = 1; i < 6; i++) if (rd32(buf + p + 4*i) != 0xd503201fu) { nops = 0; break; }
+            if (!nops) continue;
+            int64_t imm = (int64_t)(w & 0x03ffffffu);
+            if (imm & (1 << 25)) imm -= (1 << 26);
+            uint64_t from = plk_vm + (p - plk_fo);
+            if (from + (uint64_t)(imm * 4) == gc_va) { gpio_at = p; hits++; }
+        }
+        if (hits != 1)
+            die("D2186 GPIO mapper gone but no unique branch to the GPIO cave found");
+    }
+
     /* GPIO site VA */
     uint64_t gp_va = plk_vm + (gpio_at - plk_fo);
 
@@ -675,7 +843,8 @@ int main(int argc, char **argv)
                 die("gpio cave not zero-filled; refusing");
     }
 
-    if (plist_done&&tab_done&&n_msk==0&&n_gpio==0&&(no_boost||boost_done)) {
+    if (plist_done&&tab_done&&n_msk==0&&n_gpio==0&&(no_boost||boost_done)&&
+        gpioenc_done) {
         printf("Already fully patched. Nothing to do.\n");
         free(buf); return 0;
     }
@@ -768,6 +937,33 @@ int main(int argc, char **argv)
         printf("[7] -B: 5V boost skipped\n");
     }
 
+    /* ---- [8] D2207 GPIO register encoding ---- */
+    if (no_gpioenc) {
+        printf("[8] -G: D2207 GPIO encoding skipped\n");
+    } else {
+        const struct {
+            size_t at; int done; const insn_patch_t *p; size_t np; const char *name;
+        } blk[2] = {
+            { gcfg_at, gcfg_done, GPIO_CFG_PATCH, NELEM(GPIO_CFG_PATCH), "_setGPIOFunction" },
+            { gout_at, gout_done, GPIO_OUT_PATCH, NELEM(GPIO_OUT_PATCH), "GPIO set-output"  },
+        };
+        for (int b=0; b<2; b++) {
+            if (blk[b].done) {
+                printf("[8] %s already D2207-encoded\n",blk[b].name);
+                continue;
+            }
+            for (size_t i=0; i<blk[b].np; i++) {
+                size_t p=blk[b].at+4*(size_t)blk[b].p[i].idx;
+                wr32(buf+p,blk[b].p[i].new_);
+                if (verbose)
+                    printf("      @file+0x%zx %08x -> %08x  %s\n",p,
+                           blk[b].p[i].old,blk[b].p[i].new_,blk[b].p[i].what);
+            }
+            printf("[8] %s @file+0x%zx -> D2207 encoding (%zu insns)\n",
+                   blk[b].name,blk[b].at,blk[b].np);
+        }
+    }
+
     /* ---- post-patch verification ---- */
     if (count_bytes(buf,(size_t)fsz,D2207_LDO_TABLE,LDO_BYTES,NULL)<1)
         die("post-patch: D2207 LDO table not present");
@@ -791,10 +987,24 @@ int main(int argc, char **argv)
             die("post-patch: boost back-branch verification failed");
     }
 
-    printf("Verified: pmu,d2207 match, D2207 LDO table, masks, GPIO guard%s.\n",
-           no_boost?"":", 5V boost");
+    if (!no_gpioenc) {
+        size_t at;
+        if (!find_insn_block(buf,gx_foff,gx_sz,
+                             SIG_GPIO_OUT,NELEM(SIG_GPIO_OUT),
+                             GPIO_OUT_PATCH,NELEM(GPIO_OUT_PATCH),
+                             "GPIO set-output",&at) ||
+            !find_insn_block(buf,gx_foff,gx_sz,
+                             SIG_GPIO_CFG,NELEM(SIG_GPIO_CFG),
+                             GPIO_CFG_PATCH,NELEM(GPIO_CFG_PATCH),
+                             "_setGPIOFunction",&at))
+            die("post-patch: D2207 GPIO encoding verification failed");
+    }
+
+    printf("Verified: pmu,d2207 match, D2207 LDO table, masks, GPIO guard%s%s.\n",
+           no_boost?"":", 5V boost", no_gpioenc?"":", D2207 GPIO encoding");
     printf("\nLimits: ldo21+ rejected; 5V boost is set-only; D2207 backlight/"
-           "WLED/LCM, IDAC, and charger input-current code remain absent.\n");
+           "WLED/LCM, IDAC, and charger input-current code remain absent;\n"
+           "       GPIO bulk read/write still uses the D2186 42-byte layout.\n");
 
     if (dry) {
         printf("Dry run; nothing written.\n");
