@@ -12,3 +12,7 @@ THIS DOES NOT CONTAIN ANYTHING FOR THE CELLULAR MINI 4 AT THE MOMENT, ONLY THE W
 | `agxextractor.c`   | Extracts AGXMetalA8 from the tvOS 16.x dyld shared cache as a standalone dylib for the rootfs (un-does cache GOT/stub/objc optimizations, iOS platform, iOS GPU family feature profile). Usage: `agxextractor <tvOS dyld cache dir> <output AGXMetalA8>` |
 
 This is NOT a guide on how to install iPadOS 16.x on the iPad mini 4.
+
+# Information
+
+TRM patch and some patches may be based from [Refract](https://github.com/CelestialSayuki/refract) by [CelestialSayuki](https://github.com/CelestialSayuki). The implementations in this repo do not assume hardcoded offsets 
