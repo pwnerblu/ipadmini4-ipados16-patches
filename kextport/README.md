@@ -1,3 +1,3 @@
-# Upcoming:
+# kextport - ipadmini4-ipados16-patches
 
-Kext-porting to port important iPad kexts over to the tvOS kernel.
+Ports over some iPadOS and iPad mini 4 specific kexts, meant for fixing some hardware issues on iPad mini 4 iPadOS 16.x port.
