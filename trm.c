@@ -2,9 +2,9 @@
  *
  * Usage: trm <input_kernel.raw> <output_kernel.raw>
  *
- * This is a necessity for tvOS, not a security bypass: tvOS userlands running
- * iPadOS want USB data to work, but tvOS's kernel has no ACM/SEP interface for
- * TRM, so IOAccessoryTRM::start and _isPortFeatureDisabled(TRM) refuse to
+ * This is needed for tvOS kernel when running iPadOS userland:
+ * tvOS's kernel has no ACM/SEP interface for TRM, 
+ * so IOAccessoryTRM::start and _isPortFeatureDisabled(TRM) refuse to
  * expose USB data until TRM status is resolved — which never happens.
  *
  * Two signature-driven patches (adapted from the N56 Lightning-port recipe
