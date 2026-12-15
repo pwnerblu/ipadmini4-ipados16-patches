@@ -1,418 +1,862 @@
 /*
- * sb_patch.c — Sandbox.kext mac_policy_ops nop-stub patcher
+ * sandboxfix.c -- graft an iOS Sandbox platform profile + builtin
+ * collection into a tvOS kernelcache, and (TODO) disable Protobox.
  *
- * Patches every mac_policy_ops hook in Sandbox.kext to
- * "mov w0, #0 ; ret" so the sandbox returns 0 (allow) for all MACF checks.
+ * usage: sandboxfix <tv-kernel-in> <ios-kernel-donor> <tv-kernel-out>
  *
- * Works on any arm64 (non-PAC) prelinked kernelcache whose __PRELINK_INFO
- * contains a com.apple.security.sandbox entry with a parseable Mach-O header
- * at its _PrelinkExecutableLoadAddr.
+ * Raw Mach-O prelinked kernelcaches. No fixed offsets, no UUID check.
  *
- * Bug fixed vs previous version:
- *   find_sandbox_regions() now searches a tight 2 KB window BACKWARD from
- *   the CFBundleIdentifier match and takes the LAST (closest) occurrence of
- *   _PrelinkExecutableLoadAddr, instead of the first occurrence in a 16 KB
- *   window that spans many earlier kext entries and thus matches the wrong kext.
+ * How things are located (works on tvOS and iOS 16.1):
  *
- *   On tvOS 16.1 the plist has many kext entries between the prior kext that
- *   happened to be matched and the real Sandbox entry, causing the old code to
- *   patch a completely different kext (IOCECUserClient) while leaving the real
- *   Sandbox.kext untouched.
+ *   A "sandbox blob getter" is a short code sequence that materialises a
+ *   (pointer, size) pair for a sandbox profile or collection:
  *
- * Build:  cc -O2 -o sb_patch sb_patch.c
- * Usage:  ./sb_patch kernel.raw [--dry-run]
+ *       adrp  xP, &blob            ; blob lives in __PRELINK_TEXT
+ *       add   xP, xP, #lo12
+ *       [str  xP, [...]]           ; optional (getter form)
+ *       movz  wS, #size_lo
+ *       movk  wS, #size_hi, lsl #16
+ *       str/stp xP/xS, ...
+ *
+ *   Sandbox blobs are recognised by their header: byte[0]==0x00 and
+ *   byte[4] in {0xb9,0xba} (format version marker). Of those,
+ *   byte[1]==0x00 is a profile and byte[1]==0x80 is a collection.
+ *
+ *   platform profile  = the profile blob (byte[1]==0x00)
+ *   builtin collection = the largest collection blob (byte[1]==0x80)
+ *
+ *   Each blob is referenced exactly once (its getter), which is what
+ *   makes grafting safe.
+ *
+ * Placement:
+ *   - The donor platform profile is dropped into a __PLK_TEXT_EXEC zero
+ *     run and the getter retargeted.
+ *   - The donor builtin collection is large and must be contiguous &
+ *     resident, so we reclaim the contiguous __PRELINK_TEXT span that the
+ *     tvOS platform profile + builtin collection occupy, relocating out
+ *     the one live sub-table (and the neighbouring secondary collection)
+ *     that sit inside the span, fixing their references.
  */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdint.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
+#include <stdbool.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <errno.h>
 
-/* ── AArch64 stub ─────────────────────────────────────────────────────────── */
-static const uint32_t STUB[2] = { 0x52800000u, 0xD65F03C0u };
-
-/* ── Mach-O types ─────────────────────────────────────────────────────────── */
-#define MH_MAGIC_64    0xFEEDFACFu
-#define LC_SEGMENT_64  0x00000019u
+#define LC_SEGMENT_64 0x19
+#define MAX_SEGS      32
 
 typedef struct {
-    uint32_t magic, cputype, cpusubtype, filetype;
-    uint32_t ncmds, sizeofcmds, flags, reserved;
-} mh64_t;
-
-typedef struct { uint32_t cmd, cmdsize; } lc_t;
+    char     name[17];
+    uint64_t vm, vmsz, fo, fs;
+} seg_t;
 
 typedef struct {
-    uint32_t cmd, cmdsize;
-    char     segname[16];
-    uint64_t vmaddr, vmsize, fileoff, filesize;
-    uint32_t maxprot, initprot, nsects, flags;
-} seg64_t;
+    const char *path;
+    uint8_t   *data;
+    size_t     size;
+    seg_t      segs[MAX_SEGS];
+    int        nsegs;
+    uint64_t   plk_text_vm, plk_text_sz;    /* __PRELINK_TEXT */
 
-/* ── Kernel segment table ─────────────────────────────────────────────────── */
-#define MAX_SEGS 32
-typedef struct { char name[17]; uint64_t va, size, foff; } seg_t;
-static seg_t segs[MAX_SEGS];
-static int   nseg = 0;
+    /* zero-fill free list (built once, consumed by alloc) */
+    struct { uint64_t vm; size_t len; } runs[256];
+    int nruns;
+} kern_t;
 
-static void parse_kernel_segments(const uint8_t *buf)
-{
-    const mh64_t *mh = (const mh64_t *)buf;
-    const uint8_t *lcp = buf + sizeof(mh64_t);
-    for (uint32_t i = 0; i < mh->ncmds && nseg < MAX_SEGS; i++) {
-        const lc_t *l = (const lc_t *)lcp;
-        if (l->cmd == LC_SEGMENT_64) {
-            const seg64_t *s = (const seg64_t *)lcp;
-            seg_t *g = &segs[nseg++];
-            memcpy(g->name, s->segname, 16); g->name[16] = '\0';
-            g->va   = s->vmaddr;
-            g->size = s->vmsize;
-            g->foff = s->fileoff;
-        }
-        lcp += l->cmdsize;
-    }
+/* ---------- file I/O ---------- */
+
+static int read_file(const char *path, uint8_t **out, size_t *sz) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { fprintf(stderr, "open %s: %s\n", path, strerror(errno)); return -1; }
+    struct stat st;
+    if (fstat(fd, &st) < 0) { close(fd); return -1; }
+    uint8_t *buf = malloc(st.st_size);
+    if (!buf) { close(fd); return -1; }
+    if (read(fd, buf, st.st_size) != st.st_size) { free(buf); close(fd); return -1; }
+    close(fd);
+    *out = buf; *sz = st.st_size;
+    return 0;
 }
 
-static uint64_t va_to_foff(uint64_t va)
-{
-    for (int i = 0; i < nseg; i++)
-        if (va >= segs[i].va && va < segs[i].va + segs[i].size)
-            return segs[i].foff + (va - segs[i].va);
-    return UINT64_MAX;
+static int write_file(const char *path, const uint8_t *buf, size_t sz) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { fprintf(stderr, "open %s: %s\n", path, strerror(errno)); return -1; }
+    if (write(fd, buf, sz) != (ssize_t)sz) { close(fd); return -1; }
+    close(fd); return 0;
 }
 
-/* ── PRELINK_INFO helpers ─────────────────────────────────────────────────── */
+/* ---------- Mach-O ---------- */
 
-static int find_prelink_info(const uint8_t *buf, size_t bufsz,
-                             uint64_t *foff, uint64_t *fsz)
-{
-    const mh64_t *mh = (const mh64_t *)buf;
-    const uint8_t *lcp = buf + sizeof(mh64_t);
-    for (uint32_t i = 0; i < mh->ncmds; i++) {
-        const lc_t *l = (const lc_t *)lcp;
-        if (l->cmd == LC_SEGMENT_64) {
-            const seg64_t *s = (const seg64_t *)lcp;
-            if (!strncmp(s->segname, "__PRELINK_INFO", 16)) {
-                *foff = s->fileoff;
-                *fsz  = s->filesize;
-                return (s->fileoff + s->filesize <= bufsz);
-            }
+static int parse_macho(kern_t *K) {
+    if (*(uint32_t *)K->data != 0xfeedfacf) { fprintf(stderr, "%s: bad magic\n", K->path); return -1; }
+    uint32_t ncmds = *(uint32_t *)(K->data + 16);
+    size_t off = 32;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        uint32_t cmd = *(uint32_t *)(K->data + off), cmdsize = *(uint32_t *)(K->data + off + 4);
+        if (cmd == LC_SEGMENT_64 && K->nsegs < MAX_SEGS) {
+            seg_t *s = &K->segs[K->nsegs++];
+            memset(s, 0, sizeof(*s));
+            memcpy(s->name, K->data + off + 8, 16);
+            s->vm   = *(uint64_t *)(K->data + off + 24);
+            s->vmsz = *(uint64_t *)(K->data + off + 32);
+            s->fo   = *(uint64_t *)(K->data + off + 40);
+            s->fs   = *(uint64_t *)(K->data + off + 48);
         }
-        lcp += l->cmdsize;
-        if (lcp + 8 > buf + bufsz) break;
+        off += cmdsize;
     }
     return 0;
 }
 
-static const char *mem_find(const char *hay, size_t hlen,
-                            const char *needle, size_t nlen)
-{
-    if (!nlen || hlen < nlen) return NULL;
-    for (size_t i = 0; i + nlen <= hlen; i++)
-        if (hay[i] == needle[0] && !memcmp(hay + i, needle, nlen))
-            return hay + i;
+static seg_t *seg_by_name(kern_t *K, const char *name) {
+    for (int i = 0; i < K->nsegs; i++)
+        if (strcmp(K->segs[i].name, name) == 0) return &K->segs[i];
     return NULL;
 }
 
-/*
- * Find the LAST occurrence of needle in [hay, hay+hlen).
- * Returns a pointer to it, or NULL.
- */
-static const char *mem_rfind(const char *hay, size_t hlen,
-                             const char *needle, size_t nlen)
-{
-    if (!nlen || hlen < nlen) return NULL;
-    const char *last = NULL;
-    for (size_t i = 0; i + nlen <= hlen; i++)
-        if (hay[i] == needle[0] && !memcmp(hay + i, needle, nlen))
-            last = hay + i;
-    return last;
+static uint64_t vm2off(kern_t *K, uint64_t vm, size_t len) {
+    for (int i = 0; i < K->nsegs; i++) {
+        seg_t *s = &K->segs[i];
+        if (s->fs && vm >= s->vm && vm + len <= s->vm + s->fs)
+            return s->fo + (vm - s->vm);
+    }
+    return 0;
 }
 
-/*
- * Parse a uint64_t hex/dec value from a plist <integer> tag whose opening
- * '>' has already been consumed; *p points just past it.  Returns 1 on success.
- */
-static int parse_plist_int(const char *p, const char *end, uint64_t *val)
-{
-    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n')) p++;
-    if (p >= end) return 0;
-    char *endp;
-    *val = strtoull(p, &endp, 0);
-    return endp != p;
+static uint8_t *vm_ptr(kern_t *K, uint64_t vm, size_t len) {
+    uint64_t o = vm2off(K, vm, len);
+    return o ? K->data + o : NULL;
 }
 
-/*
- * Locate the Sandbox.kext prelink entry and extract its __TEXT_EXEC and
- * __DATA_CONST virtual address and size from the embedded kext Mach-O.
+static uint32_t rd32(kern_t *K, uint64_t vm) {
+    uint8_t *p = vm_ptr(K, vm, 4);
+    if (!p) { fprintf(stderr, "rd32 OOR %#llx\n", (unsigned long long)vm); exit(1); }
+    return *(uint32_t *)p;
+}
+static void wr32(kern_t *K, uint64_t vm, uint32_t w) {
+    uint8_t *p = vm_ptr(K, vm, 4);
+    if (!p) { fprintf(stderr, "wr32 OOR %#llx\n", (unsigned long long)vm); exit(1); }
+    *(uint32_t *)p = w;
+}
+
+static int find_prelink_text(kern_t *K) {
+    seg_t *pt = seg_by_name(K, "__PRELINK_TEXT");
+    if (!pt || !pt->fs) { fprintf(stderr, "%s: no __PRELINK_TEXT\n", K->path); return -1; }
+    K->plk_text_vm = pt->vm; K->plk_text_sz = pt->fs;
+    return 0;
+}
+
+/* ---------- ARM64 helpers ---------- */
+
+static uint64_t adrp_target(uint32_t w, uint64_t pc) {
+    uint64_t imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3);
+    int64_t s = (imm >> 20) ? (int64_t)imm - (1 << 21) : (int64_t)imm;
+    return (pc & ~0xfffULL) + ((uint64_t)s << 12);
+}
+static uint32_t enc_adrp(uint64_t pc, uint64_t target, unsigned rd) {
+    int64_t delta = ((int64_t)(target & ~0xfffULL)) - (int64_t)(pc & ~0xfffULL);
+    delta >>= 12;
+    uint32_t imm21 = (uint32_t)(delta & ((1 << 21) - 1));
+    return 0x90000000 | ((imm21 & 3) << 29) | (((imm21 >> 2) & 0x7ffff) << 5) | (rd & 31);
+}
+static uint32_t enc_add_imm(unsigned rd, unsigned rn, uint32_t imm12) {
+    return 0x91000000 | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5) | (rd & 31);
+}
+static uint32_t enc_movz32(unsigned rd, uint32_t imm16, unsigned shift) {
+    return 0x52800000 | (((shift / 16) & 3) << 21) | ((imm16 & 0xffff) << 5) | (rd & 31);
+}
+static uint32_t enc_movk32(unsigned rd, uint32_t imm16, unsigned shift) {
+    return 0x72800000 | (((shift / 16) & 3) << 21) | ((imm16 & 0xffff) << 5) | (rd & 31);
+}
+static bool is_adrp(uint32_t w)    { return (w & 0x9f000000) == 0x90000000; }
+static bool is_add_imm(uint32_t w) { return (w & 0xff800000) == 0x91000000; }
+static bool is_movz32(uint32_t w)  { return (w & 0xff800000) == 0x52800000; }
+static bool is_movk32(uint32_t w)  { return (w & 0xff800000) == 0x72800000; }
+static bool is_b(uint32_t w)       { return (w & 0xfc000000) == 0x14000000; }
+static bool is_ret(uint32_t w)     { return (w & 0xfffffc1f) == 0xd65f0000; }
+static bool is_cbz_w(uint32_t w)   { return (w & 0xff000000) == 0x34000000; }
+static bool is_movz_x0imm(uint32_t w) { return (w & 0xffffffe0) == 0xd2800000; } /* movz Xn,#0 */
+
+static uint32_t enc_b(uint64_t pc, uint64_t target) {
+    return 0x14000000 | (((uint32_t)(((int64_t)target - (int64_t)pc) >> 2)) & 0x03ffffff);
+}
+static uint32_t enc_beq(uint64_t pc, uint64_t target) {
+    return 0x54000000 | ((((uint32_t)(((int64_t)target - (int64_t)pc) >> 2)) & 0x7ffff) << 5) | 0 /*EQ*/;
+}
+static uint32_t enc_cmp_w_imm(unsigned rn, uint32_t imm12) {
+    return 0x71000000 | ((imm12 & 0xfff) << 10) | ((rn & 31) << 5) | 31;
+}
+static bool is_ldr_q(uint32_t w)   { return (w & 0xffc00000) == 0x3dc00000; } /* LDR Qt,[Xn,#imm] */
+static unsigned regd(uint32_t w) { return w & 31; }
+static unsigned regn(uint32_t w) { return (w >> 5) & 31; }
+
+/* If w is an unsigned-offset LDR/STR (any width incl. SIMD), return base
+ * reg and the byte offset; else return -1. */
+static int ldrstr_imm(uint32_t w, unsigned *base, uint32_t *byteoff) {
+    if ((w & 0x3b000000) != 0x39000000) return -1;
+    unsigned size = (w >> 30) & 3;
+    unsigned V = (w >> 26) & 1, opc = (w >> 22) & 3;
+    unsigned scale = size;
+    if (V && size == 0 && (opc == 3 || opc == 1)) scale = 4; /* 128-bit */
+    *base = regn(w);
+    *byteoff = ((w >> 10) & 0xfff) << scale;
+    return 0;
+}
+
+/* ---------- precise xref finder ----------
  *
- * KEY FIX: The previous version searched a 16 KB window centred BEFORE the
- * CFBundleIdentifier string match for _PrelinkExecutableLoadAddr.  With many
- * kext entries in that window, it matched the WRONG entry's LoadAddr.
- *
- * The corrected logic:
- *   1. Locate CFBundleIdentifier = com.apple.security.sandbox.
- *   2. In a 2 KB window BEFORE that hit, find the LAST (i.e. closest/most
- *      recent) _PrelinkExecutableLoadAddr.  The LoadAddr key always appears
- *      earlier in the same <dict> entry than CFBundleIdentifier, so 2 KB
- *      backward is more than enough and small enough not to reach a prior
- *      entry's LoadAddr.
- *   3. Parse the kext Mach-O at that address.
- *
- * Returns 1 on success, 0 on failure.
+ * For each ADRP in the executable segments, pair it with the FIRST
+ * following instruction (within 4) that uses its destination register
+ * via ADD #imm or LDR/STR #imm, and record the resolved target if it
+ * lands in [lo, hi). (A reload of the ADRP register ends the pairing.)
  */
-static int find_sandbox_regions(const uint8_t *buf, size_t bufsz,
-                                uint64_t *text_va,  uint64_t *text_sz,
-                                uint64_t *data_va,  uint64_t *data_sz)
-{
-    uint64_t info_foff, info_fsz;
-    if (!find_prelink_info(buf, bufsz, &info_foff, &info_fsz)) {
-        fprintf(stderr, "[-] __PRELINK_INFO not found\n");
-        return 0;
-    }
 
-    const char *info = (const char *)buf + info_foff;
-    size_t info_len  = info_fsz;
-    while (info_len && info[info_len - 1] == '\0') info_len--;
+typedef struct { uint64_t pc; uint64_t target; bool is_add; } ref_t;
 
-    /* Step 1: find the Sandbox CFBundleIdentifier. */
-    static const char SB_ID[] =
-        "<key>CFBundleIdentifier</key>"
-        "<string>com.apple.security.sandbox</string>";
-    const size_t SB_ID_LEN = sizeof(SB_ID) - 1;
-
-    const char *id_hit = mem_find(info, info_len, SB_ID, SB_ID_LEN);
-    if (!id_hit) {
-        fprintf(stderr, "[-] Sandbox.kext entry not found in __PRELINK_INFO\n");
-        return 0;
-    }
-    printf("[*] Sandbox CFBundleIdentifier at info+0x%zx\n",
-           (size_t)(id_hit - info));
-
-    /*
-     * Step 2: find the LAST _PrelinkExecutableLoadAddr in the 2 KB before
-     * the CFBundleIdentifier hit.  "Last" = closest to the hit = the one
-     * belonging to the same <dict> entry.
-     *
-     * We use 2048 bytes: the LoadAddr key is always within a few hundred
-     * bytes before the CFBundleIdentifier in any Apple prelink plist, while
-     * the prior kext entry ends well before that.
-     */
-    static const char LA_KEY[] = "<key>_PrelinkExecutableLoadAddr</key>";
-    const size_t LA_KEY_LEN = sizeof(LA_KEY) - 1;
-
-    size_t id_off = (size_t)(id_hit - info);
-    size_t win_start = (id_off > 2048) ? id_off - 2048 : 0;
-    size_t win_len   = id_off - win_start;
-
-    const char *la_key = mem_rfind(info + win_start, win_len, LA_KEY, LA_KEY_LEN);
-    if (!la_key) {
-        fprintf(stderr,
-            "[-] _PrelinkExecutableLoadAddr not found in 2 KB before "
-            "CFBundleIdentifier\n"
-            "    info window: +0x%zx .. +0x%zx\n",
-            win_start, id_off);
-        return 0;
-    }
-
-    /* Skip past the key to the <integer ...> tag. */
-    const char *p = la_key + LA_KEY_LEN;
-    const char *info_end = info + info_len;
-
-    /* skip to '>' of <integer ...> */
-    const char *gt = memchr(p, '>', (size_t)(info_end - p));
-    if (!gt) { fprintf(stderr, "[-] Bad plist integer tag for LoadAddr\n"); return 0; }
-    p = gt + 1;
-
-    uint64_t load_addr;
-    if (!parse_plist_int(p, info_end, &load_addr)) {
-        fprintf(stderr, "[-] Failed to parse Sandbox LoadAddr value\n");
-        return 0;
-    }
-
-    printf("[*] Sandbox.kext _PrelinkExecutableLoadAddr = 0x%llx\n",
-           (unsigned long long)load_addr);
-
-    /* Step 3: map to file offset and parse kext Mach-O. */
-    uint64_t kext_foff = va_to_foff(load_addr);
-    if (kext_foff == UINT64_MAX) {
-        fprintf(stderr, "[-] Cannot map Sandbox load addr 0x%llx to file offset\n",
-                (unsigned long long)load_addr);
-        return 0;
-    }
-    printf("[*] Sandbox.kext Mach-O at file offset 0x%llx\n",
-           (unsigned long long)kext_foff);
-
-    if (kext_foff + 64 > bufsz) {
-        fprintf(stderr, "[-] Sandbox kext Mach-O header out of file\n");
-        return 0;
-    }
-
-    const uint8_t *kext = buf + kext_foff;
-    const mh64_t  *kmh  = (const mh64_t *)kext;
-    if (kmh->magic != MH_MAGIC_64) {
-        fprintf(stderr, "[-] Sandbox kext bad Mach-O magic: 0x%x\n", kmh->magic);
-        return 0;
-    }
-
-    *text_va = 0; *text_sz = 0;
-    *data_va = 0; *data_sz = 0;
-
-    const uint8_t *lcp = kext + sizeof(mh64_t);
-    for (uint32_t i = 0; i < kmh->ncmds; i++) {
-        if (lcp + sizeof(lc_t) > kext + 0x80000) break;
-        const lc_t *l = (const lc_t *)lcp;
-        if (l->cmd == LC_SEGMENT_64 && l->cmdsize >= sizeof(seg64_t)) {
-            const seg64_t *s = (const seg64_t *)lcp;
-            if (!strncmp(s->segname, "__TEXT_EXEC",  16)) {
-                *text_va = s->vmaddr; *text_sz = s->vmsize;
-            } else if (!strncmp(s->segname, "__DATA_CONST", 16)) {
-                *data_va = s->vmaddr; *data_sz = s->vmsize;
+static int find_refs(kern_t *K, uint64_t lo, uint64_t hi, ref_t *out, int max) {
+    int n = 0;
+    const char *segs[] = { "__TEXT_EXEC", "__PLK_TEXT_EXEC" };
+    for (int si = 0; si < 2; si++) {
+        seg_t *S = seg_by_name(K, segs[si]);
+        if (!S || !S->fs) continue;
+        uint32_t *w = (uint32_t *)(K->data + S->fo);
+        size_t nw = S->fs / 4;
+        for (size_t i = 0; i < nw; i++) {
+            if (!is_adrp(w[i])) continue;
+            unsigned rd = regd(w[i]);
+            uint64_t pc = S->vm + 4 * i;
+            uint64_t page = adrp_target(w[i], pc);
+            for (int j = 1; j < 4 && i + j < nw; j++) {
+                uint32_t aw = w[i + j];
+                if (is_add_imm(aw) && regn(aw) == rd) {
+                    uint64_t t = page + ((aw >> 10) & 0xfff);
+                    if (t >= lo && t < hi && n < max)
+                        out[n++] = (ref_t){ pc + 4 * j, t, true };
+                    break;
+                }
+                unsigned b; uint32_t bo;
+                if (ldrstr_imm(aw, &b, &bo) == 0 && b == rd) {
+                    uint64_t t = page + bo;
+                    if (t >= lo && t < hi && n < max)
+                        out[n++] = (ref_t){ pc + 4 * j, t, false };
+                    break;
+                }
+                if (is_adrp(aw) && regd(aw) == rd) break;
             }
         }
-        lcp += l->cmdsize;
     }
-
-    if (!*text_va || !*data_va) {
-        fprintf(stderr,
-            "[-] Sandbox kext missing __TEXT_EXEC or __DATA_CONST\n"
-            "    text_va=0x%llx data_va=0x%llx\n"
-            "    Is this the right kernel? "
-            "Verify CFBundleName is 'Seatbelt sandbox policy'.\n",
-            (unsigned long long)*text_va, (unsigned long long)*data_va);
-        return 0;
-    }
-
-    return 1;
+    return n;
 }
 
-/* ── Main ─────────────────────────────────────────────────────────────────── */
-
-int main(int argc, char **argv)
-{
-    if (argc < 2) {
-        fprintf(stderr,
-            "usage: %s <kernel.raw> [--dry-run]\n"
-            "       --dry-run  scan and report, do not write\n", argv[0]);
-        return 1;
-    }
-    int dry = (argc >= 3 && strcmp(argv[2], "--dry-run") == 0);
-
-    int fd = open(argv[1], dry ? O_RDONLY : O_RDWR);
-    if (fd < 0) { perror("open"); return 1; }
-
-    struct stat st;
-    if (fstat(fd, &st) < 0) { perror("fstat"); return 1; }
-    size_t fsz = (size_t)st.st_size;
-
-    int prot  = PROT_READ | (dry ? 0 : PROT_WRITE);
-    int flags = dry ? MAP_PRIVATE : MAP_SHARED;
-    uint8_t *buf = mmap(NULL, fsz, prot, flags, fd, 0);
-    if (buf == MAP_FAILED) { perror("mmap"); return 1; }
-    close(fd);
-
-    if (fsz < sizeof(mh64_t) || ((mh64_t *)buf)->magic != MH_MAGIC_64) {
-        fprintf(stderr, "[-] Not a 64-bit Mach-O (bad magic)\n");
-        return 1;
-    }
-
-    parse_kernel_segments(buf);
-    printf("[*] Parsed %d kernel segments\n", nseg);
-
-    uint64_t sb_text_va, sb_text_sz, sb_data_va, sb_data_sz;
-    if (!find_sandbox_regions(buf, fsz,
-                              &sb_text_va, &sb_text_sz,
-                              &sb_data_va, &sb_data_sz))
-        return 1;
-
-    uint64_t sb_text_foff = va_to_foff(sb_text_va);
-    uint64_t sb_data_foff = va_to_foff(sb_data_va);
-
-    if (sb_text_foff == UINT64_MAX || sb_data_foff == UINT64_MAX) {
-        fprintf(stderr,
-            "[-] Cannot map Sandbox segment VAs to file offsets\n"
-            "    TEXT_EXEC VA=0x%llx  DATA_CONST VA=0x%llx\n",
-            (unsigned long long)sb_text_va, (unsigned long long)sb_data_va);
-        return 1;
-    }
-
-    printf("[*] Sandbox.kext TEXT_EXEC  VA=0x%llx  foff=0x%llx  size=0x%llx\n",
-           (unsigned long long)sb_text_va,
-           (unsigned long long)sb_text_foff,
-           (unsigned long long)sb_text_sz);
-    printf("[*] Sandbox.kext DATA_CONST VA=0x%llx  foff=0x%llx  size=0x%llx\n",
-           (unsigned long long)sb_data_va,
-           (unsigned long long)sb_data_foff,
-           (unsigned long long)sb_data_sz);
-
-    if (sb_data_foff + sb_data_sz > fsz || sb_text_foff + sb_text_sz > fsz) {
-        fprintf(stderr, "[-] Region extends beyond file — corrupted input?\n");
-        return 1;
-    }
-
-    /*
-     * Scan DATA_CONST for 8-byte aligned pointers into Sandbox TEXT_EXEC.
-     * Non-null entries pointing into TEXT_EXEC are mac_policy_ops hook pointers.
-     * Null slots (unimplemented hooks) are skipped.
-     *
-     * Note: arm64 (A8), not arm64e — no PAC bits, pointers are raw VAs.
-     */
-    const uint64_t *data_const = (const uint64_t *)(buf + sb_data_foff);
-    size_t nslots = (size_t)(sb_data_sz / 8);
-
-    int patched   = 0;
-    int skipped   = 0;
-    int too_small = 0;
-
-    printf("[*] Scanning %zu pointer slots in DATA_CONST...\n\n", nslots);
-
-    for (size_t i = 0; i < nslots; i++) {
-        uint64_t ptr = data_const[i];
-
-        if (ptr < sb_text_va || ptr >= sb_text_va + sb_text_sz)
-            continue;
-
-        uint64_t fn_foff = va_to_foff(ptr);
-        if (fn_foff == UINT64_MAX) continue;
-
-        if (fn_foff + 8 > fsz) { too_small++; continue; }
-
-        uint32_t *insn = (uint32_t *)(buf + fn_foff);
-
-        if (insn[0] == STUB[0] && insn[1] == STUB[1]) { skipped++; continue; }
-
-        printf("%s hook @ DATA_CONST+0x%04zx  fn_VA=0x%llx  fn_foff=0x%llx\n",
-               dry ? "    [DRY]" : "[PATCH]",
-               i * 8,
-               (unsigned long long)ptr,
-               (unsigned long long)fn_foff);
-
-        if (!dry) {
-            insn[0] = STUB[0];
-            insn[1] = STUB[1];
-        }
-        patched++;
-    }
-
-    printf("\n");
-    printf("[*] %-12s  %d mac_policy_ops hooks\n",
-           dry ? "Would patch" : "Patched", patched);
-    printf("[*] Already stubbed: %d\n", skipped);
-    if (too_small)
-        printf("[!] Skipped (too small): %d  (investigate)\n", too_small);
-
-    if (dry)
-        printf("[*] Dry run — no changes written.\n");
+/* Re-encode a single ADD/LDR/STR + its ADRP so the pair resolves to
+ * new_target. The ADRP sits somewhere in the few insns before use_pc;
+ * find it by matching the destination register. */
+static void retarget_pair(kern_t *K, uint64_t use_pc, uint64_t new_target) {
+    uint32_t uw = rd32(K, use_pc);
+    unsigned rd;
+    uint32_t cur_lo;           /* current low bits contributed by the use insn */
+    bool add = is_add_imm(uw);
+    if (add) { rd = regn(uw); cur_lo = (uw >> 10) & 0xfff; }
     else {
-        printf("[*] Done.\n");
-        if (msync(buf, fsz, MS_SYNC) != 0) perror("[!] msync");
+        unsigned b; uint32_t bo;
+        if (ldrstr_imm(uw, &b, &bo) != 0) { fprintf(stderr, "retarget: not add/ldr @%#llx\n",(unsigned long long)use_pc); exit(1); }
+        rd = b; cur_lo = bo;   /* keep the same offset, move the page */
+    }
+    /* walk backward to find the adrp xrd */
+    uint64_t adrp_pc = 0;
+    for (int back = 1; back <= 8; back++) {
+        uint32_t w = rd32(K, use_pc - 4 * back);
+        if (is_adrp(w) && regd(w) == rd) { adrp_pc = use_pc - 4 * back; break; }
+    }
+    if (!adrp_pc) { fprintf(stderr, "retarget: adrp not found before %#llx\n", (unsigned long long)use_pc); exit(1); }
+
+    if (add) {
+        wr32(K, adrp_pc, enc_adrp(adrp_pc, new_target, rd));
+        wr32(K, use_pc, enc_add_imm(regd(uw), rd, new_target & 0xfff));
+    } else {
+        /* keep the scaled offset; point the page so page+off == new_target */
+        uint64_t page = new_target - cur_lo;
+        wr32(K, adrp_pc, enc_adrp(adrp_pc, page, rd));
+        /* use insn unchanged (same offset) */
+    }
+}
+
+/* ---------- zero-fill allocator ---------- */
+
+static void build_free_list(kern_t *K, const char *segname) {
+    seg_t *S = seg_by_name(K, segname);
+    if (!S || !S->fs) return;
+    uint8_t *p = K->data + S->fo;
+    size_t sz = S->fs, i = 0;
+    while (i < sz && K->nruns < 256) {
+        if (p[i] == 0) {
+            size_t j = i;
+            while (j < sz && p[j] == 0) j++;
+            if (j - i >= 0x40) { K->runs[K->nruns].vm = S->vm + i; K->runs[K->nruns].len = j - i; K->nruns++; }
+            i = j;
+        } else i++;
+    }
+}
+
+/* Allocate `need` bytes (16-aligned) from the free list, leaving a 16-byte
+ * 0xff guard after. Avoids any run overlapping [prot_lo, prot_hi). */
+static uint64_t zalloc(kern_t *K, size_t need, uint64_t prot_lo, uint64_t prot_hi) {
+    size_t want = (need + 16 + 15) & ~15UL;
+    for (int i = 0; i < K->nruns; i++) {
+        uint64_t vm = (K->runs[i].vm + 15) & ~15ULL;
+        size_t slack = K->runs[i].len - (vm - K->runs[i].vm);
+        if (K->runs[i].len < (vm - K->runs[i].vm) || slack < want) continue;
+        if (prot_lo && vm < prot_hi && vm + want > prot_lo) continue;
+        uint8_t *p = vm_ptr(K, vm, need);
+        if (!p) continue;
+        for (size_t k = 0; k < need; k++) if (p[k]) { p = NULL; break; }
+        if (!p) continue;
+        /* consume */
+        uint64_t used_end = vm + want;
+        K->runs[i].len -= (used_end - K->runs[i].vm);
+        K->runs[i].vm = used_end;
+        memset(vm_ptr(K, vm + need, 16), 0xff, 16);
+        return vm;
+    }
+    fprintf(stderr, "zalloc: no run fits %zu bytes\n", need);
+    exit(1);
+}
+
+/* ---------- sandbox blob discovery ---------- */
+
+typedef struct {
+    uint64_t getter_use_pc;   /* the add/ldr/str that computes the ptr */
+    uint64_t movz_pc, movk_pc;
+    unsigned reg_s;
+    uint64_t blob_vm;
+    uint32_t blob_size;
+    uint8_t  hdr[8];
+} blob_t;
+
+/* classify: 0=not sandbox, 1=profile, 2=collection */
+static int classify(const uint8_t *h) {
+    if (h[0] != 0x00) return 0;
+    if (h[4] != 0xb9 && h[4] != 0xba) return 0;
+    if (h[1] == 0x00) return 1;
+    if (h[1] == 0x80) return 2;
+    return 0;
+}
+
+/* Find all sandbox-blob getters: ADRP+ADD into __PRELINK_TEXT, followed
+ * within a few insns by MOVZ+MOVK (the size). */
+static int scan_blobs(kern_t *K, blob_t *out, int max) {
+    int n = 0;
+    seg_t *S = seg_by_name(K, "__PLK_TEXT_EXEC");
+    if (!S || !S->fs) return 0;
+    uint32_t *w = (uint32_t *)(K->data + S->fo);
+    size_t nw = S->fs / 4;
+    uint64_t lo = K->plk_text_vm, hi = lo + K->plk_text_sz;
+    for (size_t i = 0; i + 1 < nw; i++) {
+        if (!is_adrp(w[i]) || !is_add_imm(w[i+1])) continue;
+        if (regd(w[i]) != regd(w[i+1]) || regn(w[i+1]) != regd(w[i])) continue;
+        uint64_t pc = S->vm + 4 * i;
+        uint64_t tgt = adrp_target(w[i], pc) + ((w[i+1] >> 10) & 0xfff);
+        if (tgt < lo || tgt >= hi) continue;
+        /* movz+movk within next 4 insns */
+        for (int k = 2; k <= 5 && i + k + 1 < nw; k++) {
+            uint32_t mz = w[i+k], mk = w[i+k+1];
+            if (!is_movz32(mz) || !is_movk32(mk)) { if (is_b(w[i+k])) break; continue; }
+            if (regd(mz) != regd(mk)) continue;
+            if (((mz >> 21) & 3) != 0 || ((mk >> 21) & 3) != 1) continue;
+            uint32_t size = ((mz >> 5) & 0xffff) | (((mk >> 5) & 0xffff) << 16);
+            uint8_t *hp = vm_ptr(K, tgt, 8);
+            if (!hp) break;
+            if (classify(hp) == 0) break;
+            if (!vm_ptr(K, tgt, size)) break;  /* size must be readable */
+            if (n < max) {
+                out[n].getter_use_pc = pc + 4;           /* the ADD */
+                out[n].movz_pc = pc + 4 * k;
+                out[n].movk_pc = pc + 4 * (k + 1);
+                out[n].reg_s = regd(mz);
+                out[n].blob_vm = tgt;
+                out[n].blob_size = size;
+                memcpy(out[n].hdr, hp, 8);
+                n++;
+            }
+            break;
+        }
+    }
+    return n;
+}
+
+/* ---------- platform-profile init parameter transplant ----------
+ *
+ * The platform-profile initializer hardcodes the profile's structural
+ * parameters (operation/regex/variable counts, table sizes) as immediates
+ * and in two 16-byte literals, and the parser rejects the profile (EINVAL)
+ * if they don't match. Critically, several of these counts sit AFTER the
+ * first parser BL -- in particular the regex count (`mov w1,#N` feeding the
+ * regex-table builder): tvOS=3, iOS=9. If that count stays at 3 while the
+ * grafted blob references regex indices up to 8, the evaluator panics
+ * "platform sandbox invalid (bad regex index)" the first time a high-index
+ * regex rule is hit. So we must walk the WHOLE init sequence (to its RET),
+ * not stop at the first BL.
+ *
+ * The tvOS and iOS init sequences are instruction-for-instruction identical
+ * through the final RET, differing only in (a) ADRP/ADD page+offsets that
+ * address per-kernel globals -- which we must NOT copy -- and (b) MOVZ/MOVK
+ * structural counts and the two LDR-Q literal blocks -- which we DO copy.
+ * Only same-class instructions are ever touched, so the per-kernel pointers
+ * and the parser/builder BLs are left intact. (The profile pointer ADRP+ADD
+ * at index 0/1 is left alone -- it's already retargeted to the grafted
+ * blob.) */
+
+static uint64_t ldrq_literal(kern_t *K, uint64_t ldr_pc, uint32_t ldrw) {
+    unsigned base = regn(ldrw);
+    uint32_t off = ((ldrw >> 10) & 0xfff) << 4;
+    for (int b = 1; b <= 8; b++) {
+        uint32_t w = rd32(K, ldr_pc - 4 * b);
+        if (is_adrp(w) && regd(w) == base) return adrp_target(w, ldr_pc - 4 * b) + off;
+    }
+    return 0;
+}
+
+static void transplant_profile_init(kern_t *tv, uint64_t tv_start,
+                                    kern_t *ios, uint64_t io_start) {
+    for (int i = 0; i < 96; i++) {
+        uint64_t tp = tv_start + 4 * i, ip = io_start + 4 * i;
+        uint32_t tw = rd32(tv, tp), iw = rd32(ios, ip);
+        if (is_ret(tw) || is_ret(iw)) break;   /* end of the init function */
+        if (i < 2) continue;               /* profile-ptr ADRP+ADD: already retargeted */
+        if ((is_movz32(tw) && is_movz32(iw)) || (is_movk32(tw) && is_movk32(iw))) {
+            uint32_t mask = (0x3u << 21) | (0xffffu << 5); /* hw shift + imm16 */
+            if ((tw & mask) != (iw & mask)) {
+                wr32(tv, tp, (tw & ~mask) | (iw & mask));
+                fprintf(stderr, "    init[%d] imm %#x -> %#x\n", i,
+                        (tw >> 5) & 0xffff, (iw >> 5) & 0xffff);
+            }
+        } else if (is_ldr_q(tw) && is_ldr_q(iw)) {
+            uint64_t tl = ldrq_literal(tv, tp, tw), il = ldrq_literal(ios, ip, iw);
+            uint8_t *dp = tl ? vm_ptr(tv, tl, 16) : NULL;
+            uint8_t *sp = il ? vm_ptr(ios, il, 16) : NULL;
+            if (dp && sp) {
+                memcpy(dp, sp, 16);
+                fprintf(stderr, "    init[%d] q0 literal %#llx <- %#llx\n", i,
+                        (unsigned long long)tl, (unsigned long long)il);
+            }
+        }
+    }
+}
+
+/* ---------- patch: platform profile ---------- */
+
+static int pick_profile(kern_t *K, blob_t *list, int n, blob_t *out) {
+    int found = -1;
+    for (int i = 0; i < n; i++)
+        if (classify(list[i].hdr) == 1) {
+            if (found >= 0) { fprintf(stderr, "%s: multiple profiles?!\n", K->path); }
+            found = i;
+        }
+    if (found < 0) return -1;
+    *out = list[found];
+    return 0;
+}
+
+static int pick_builtin_collection(kern_t *K, blob_t *list, int n, blob_t *out, blob_t *other) {
+    (void)K;
+    int big = -1, sec = -1;
+    for (int i = 0; i < n; i++) {
+        if (classify(list[i].hdr) != 2) continue;
+        if (big < 0 || list[i].blob_size > list[big].blob_size) { sec = big; big = i; }
+        else if (sec < 0 || list[i].blob_size > list[sec].blob_size) sec = i;
+    }
+    if (big < 0) return -1;
+    *out = list[big];
+    if (other) { if (sec >= 0) *other = list[sec]; else memset(other, 0, sizeof(*other)); }
+    return 0;
+}
+
+static int patch_platform_profile(kern_t *tv, blob_t *tvp, blob_t *iop, kern_t *ios) {
+    fprintf(stderr, "[platform profile] tv blob=%#llx size=%#x  ios blob=%#llx size=%#x\n",
+            (unsigned long long)tvp->blob_vm, tvp->blob_size,
+            (unsigned long long)iop->blob_vm, iop->blob_size);
+    uint8_t *src = vm_ptr(ios, iop->blob_vm, iop->blob_size);
+    if (!src) { fprintf(stderr, "  ios profile unreadable\n"); return -1; }
+    uint64_t dst = zalloc(tv, iop->blob_size, 0, 0);
+    memcpy(vm_ptr(tv, dst, iop->blob_size), src, iop->blob_size);
+    retarget_pair(tv, tvp->getter_use_pc, dst);
+    /* Transplant all structural init parameters (incl. the size MOVZ/MOVK)
+     * from the iOS init site so the parser accepts the grafted profile. */
+    transplant_profile_init(tv, tvp->getter_use_pc - 4, ios, iop->getter_use_pc - 4);
+    fprintf(stderr, "  placed @ %#llx\n", (unsigned long long)dst);
+    return 0;
+}
+
+/* ---------- patch: builtin collection (reclaim span) ---------- */
+
+static int patch_builtin_collection(kern_t *tv, blob_t *tvc, blob_t *tvp, blob_t *tv_other,
+                                     blob_t *ioc, kern_t *ios) {
+    fprintf(stderr, "[builtin collection] tv blob=%#llx size=%#x  ios blob=%#llx size=%#x\n",
+            (unsigned long long)tvc->blob_vm, tvc->blob_size,
+            (unsigned long long)ioc->blob_vm, ioc->blob_size);
+
+    uint8_t *src = vm_ptr(ios, ioc->blob_vm, ioc->blob_size);
+    if (!src) { fprintf(stderr, "  ios collection unreadable\n"); return -1; }
+
+    /* The reclaimable span begins at the tvOS platform-profile blob (now
+     * dead: already copied to zero-fill & retargeted) and must be large
+     * enough to hold the donor collection. */
+    uint64_t span_lo = tvp->blob_vm;
+    uint64_t span_hi = span_lo + ioc->blob_size;
+    fprintf(stderr, "  reclaim span %#llx..%#llx (%u bytes)\n",
+            (unsigned long long)span_lo, (unsigned long long)span_hi, ioc->blob_size);
+
+    /* Everything currently live inside the span, other than the dead
+     * platform-profile body and the dead builtin-collection body we are
+     * replacing, must move out first. We handle:
+     *   - the secondary collection (tv_other), if it overlaps the span
+     *   - any remaining referenced bytes (the small live sub-table that
+     *     sits between the profile and the collection)
+     * Each is relocated and its references fixed. */
+
+    /* 1. Secondary collection: relocate whole body, fix its single getter. */
+    if (tv_other->blob_vm && tv_other->blob_vm < span_hi &&
+        tv_other->blob_vm + tv_other->blob_size > span_lo) {
+        uint64_t nw = zalloc(tv, tv_other->blob_size, span_lo, span_hi);
+        memcpy(vm_ptr(tv, nw, tv_other->blob_size),
+               vm_ptr(tv, tv_other->blob_vm, tv_other->blob_size), tv_other->blob_size);
+        retarget_pair(tv, tv_other->getter_use_pc, nw);
+        fprintf(stderr, "  relocated secondary collection %#llx -> %#llx (%u bytes)\n",
+                (unsigned long long)tv_other->blob_vm, (unsigned long long)nw, tv_other->blob_size);
     }
 
-    munmap(buf, fsz);
+    /* 2. Find remaining live references into the span that are NOT the
+     * three blob getters, group them into contiguous sub-blocks, and
+     * relocate each. */
+    ref_t refs[512];
+    int nref = find_refs(tv, span_lo, span_hi, refs, 512);
+    /* targets we already handle via getter retargets */
+    uint64_t handled[4] = { tvp->blob_vm, tvc->blob_vm, tv_other->blob_vm, 0 };
+    /* collect stray targets (sorted-ish by insertion) */
+    uint64_t stray_lo = ~0ULL, stray_hi = 0;
+    int nstray = 0;
+    for (int i = 0; i < nref; i++) {
+        bool skip = false;
+        for (int h = 0; h < 4; h++) if (handled[h] && refs[i].target == handled[h]) skip = true;
+        /* the getter ADDs resolve to blob starts; skip those exactly */
+        if (skip) continue;
+        if (refs[i].target < stray_lo) stray_lo = refs[i].target;
+        if (refs[i].target > stray_hi) stray_hi = refs[i].target;
+        nstray++;
+    }
+    if (nstray) {
+        /* Relocate the whole contiguous live sub-table. Bound it by the
+         * profile-body end and the builtin-collection start (the gap it
+         * lives in), to be safe. */
+        uint64_t blk_lo = tvp->blob_vm + tvp->blob_size;   /* after profile body */
+        uint64_t blk_hi = tvc->blob_vm;                     /* before builtin collection */
+        if (stray_lo < blk_lo) blk_lo = stray_lo;
+        if (stray_hi + 8 > blk_hi) blk_hi = stray_hi + 8;
+        size_t blk_sz = blk_hi - blk_lo;
+        fprintf(stderr, "  %d stray ref(s) -> live sub-block %#llx..%#llx (%zu bytes)\n",
+                nstray, (unsigned long long)blk_lo, (unsigned long long)blk_hi, blk_sz);
+        uint64_t nw = zalloc(tv, blk_sz, span_lo, span_hi);
+        int64_t delta = (int64_t)nw - (int64_t)blk_lo;
+        memcpy(vm_ptr(tv, nw, blk_sz), vm_ptr(tv, blk_lo, blk_sz), blk_sz);
+        /* fix every ref whose target falls in the block */
+        for (int i = 0; i < nref; i++) {
+            bool skip = false;
+            for (int h = 0; h < 4; h++) if (handled[h] && refs[i].target == handled[h]) skip = true;
+            if (skip) continue;
+            if (refs[i].target < blk_lo || refs[i].target >= blk_hi) continue;
+            retarget_pair(tv, refs[i].pc, refs[i].target + delta);
+        }
+        fprintf(stderr, "  relocated live sub-block -> %#llx (delta %#llx)\n",
+                (unsigned long long)nw, (unsigned long long)delta);
+    }
+
+    /* 3. Verify the span is now free of any reference except the three
+     * blob getters (which we retarget below). */
+    nref = find_refs(tv, span_lo, span_hi, refs, 512);
+    for (int i = 0; i < nref; i++) {
+        bool ok = false;
+        for (int h = 0; h < 4; h++) if (handled[h] && refs[i].target == handled[h]) ok = true;
+        if (!ok) {
+            fprintf(stderr, "  ERROR: stray ref remains: code@%#llx -> %#llx\n",
+                    (unsigned long long)refs[i].pc, (unsigned long long)refs[i].target);
+            return -1;
+        }
+    }
+
+    /* 4. Drop the donor collection into the span and retarget the getter. */
+    memcpy(vm_ptr(tv, span_lo, ioc->blob_size), src, ioc->blob_size);
+    retarget_pair(tv, tvc->getter_use_pc, span_lo);
+    wr32(tv, tvc->movz_pc, enc_movz32(tvc->reg_s, ioc->blob_size & 0xffff, 0));
+    wr32(tv, tvc->movk_pc, enc_movk32(tvc->reg_s, (ioc->blob_size >> 16) & 0xffff, 16));
+    fprintf(stderr, "  placed donor collection @ %#llx (%u bytes)\n",
+            (unsigned long long)span_lo, ioc->blob_size);
+    return 0;
+}
+
+/* ---------- patch: builtin-profile fallback ----------
+ *
+ * In hook..execve, a binary that names a builtin sandbox profile not present
+ * in the collection makes the lookup return EINVAL (0x16), and the kernel
+ * kills the exec ("failed to assign builtin profile"). After we swap in the
+ * iOS collection, iPhone daemons whose profiles aren't present would be
+ * killed. Instead, on EINVAL, branch to the "no profile" path (same as a
+ * platform binary with no sandbox entitlement) so the process runs
+ * unsandboxed; any other error still kills (borrowing the adjacent
+ * "failed to allocate sandbox" error text).
+ *
+ * The site is:
+ *     mov  x26, x0                      ; (preserved)
+ *     ...
+ *     adrp x8, "failed to assign builtin profile"   <-- SITE
+ *     add  x8, x8, #lo12
+ *     b    <kill-handler>
+ * rewritten to:
+ *     cmp  w0, #0x16
+ *     b.eq <no-profile>
+ *     b    <kill-setup for "failed to allocate sandbox">
+ *
+ * All three addresses are located structurally: SITE and the kill setup
+ * from the two error-string xrefs, and the no-profile target as the nearest
+ * `cbz w0` before SITE whose destination begins with `movz Xn,#0`.
+ */
+
+/* First VM address where NUL-terminated string `s` occurs (any file segment). */
+static uint64_t find_cstring(kern_t *K, const char *s) {
+    size_t slen = strlen(s);
+    for (int si = 0; si < K->nsegs; si++) {
+        seg_t *S = &K->segs[si];
+        if (!S->fs) continue;
+        uint8_t *p = K->data + S->fo;
+        for (size_t i = 0; i + slen < S->fs; i++)
+            if (p[i] == (uint8_t)s[0] && memcmp(p + i, s, slen) == 0 && p[i + slen] == 0)
+                return S->vm + i;
+    }
+    return 0;
+}
+
+/* Resolve the single ADRP+ADD that targets cstring `s`; returns the ADRP pc. */
+static int find_str_adrp(kern_t *K, const char *s, uint64_t *adrp_pc) {
+    uint64_t svm = find_cstring(K, s);
+    if (!svm) return -1;
+    ref_t r[8];
+    int n = find_refs(K, svm, svm + 1, r, 8);
+    if (n != 1) return -1;
+    uint64_t use = r[0].pc;                 /* the ADD */
+    for (int b = 1; b <= 4; b++) {
+        if (is_adrp(rd32(K, use - 4 * b))) { *adrp_pc = use - 4 * b; return 0; }
+    }
+    return -1;
+}
+
+static int patch_builtin_fallback(kern_t *tv) {
+    fprintf(stderr, "[builtin fallback]\n");
+
+    uint64_t site;
+    if (find_str_adrp(tv, "failed to assign builtin profile", &site) < 0) {
+        fprintf(stderr, "  SITE not found\n"); return -1;
+    }
+    if (!is_adrp(rd32(tv, site)) || !is_add_imm(rd32(tv, site + 4)) || !is_b(rd32(tv, site + 8))) {
+        fprintf(stderr, "  unexpected SITE shape @%#llx\n", (unsigned long long)site); return -1;
+    }
+
+    uint64_t kill;   /* adrp of "failed to allocate sandbox" */
+    if (find_str_adrp(tv, "failed to allocate sandbox", &kill) < 0) {
+        fprintf(stderr, "  KILL setup not found\n"); return -1;
+    }
+
+    /* no-profile branch: nearest `cbz w0, T` before SITE whose target begins
+     * with `movz Xn,#0` (the null-profile setup). */
+    uint64_t no_profile = 0;
+    for (int b = 1; b <= 64; b++) {
+        uint64_t pc = site - 4 * b;
+        uint32_t w = rd32(tv, pc);
+        if (is_cbz_w(w) && regd(w) == 0) {
+            int32_t imm = (int32_t)((w >> 5) & 0x7ffff);
+            if (imm & 0x40000) imm |= ~0x7ffff;
+            uint64_t tgt = pc + (int64_t)imm * 4;
+            if (is_movz_x0imm(rd32(tv, tgt))) { no_profile = tgt; break; }
+        }
+    }
+    if (!no_profile) { fprintf(stderr, "  no-profile branch not found\n"); return -1; }
+
+    fprintf(stderr, "  site=%#llx no_profile=%#llx kill=%#llx\n",
+            (unsigned long long)site, (unsigned long long)no_profile, (unsigned long long)kill);
+
+    wr32(tv, site,     enc_cmp_w_imm(0, 0x16));
+    wr32(tv, site + 4, enc_beq(site + 4, no_profile));
+    wr32(tv, site + 8, enc_b(site + 8, kill));
+    return 0;
+}
+
+/* ---------- patch: protobox disable ----------
+ *
+ * At exec, the sandbox evaluator decides whether a binary runs under protobox
+ * by looking its code-signing identity up in the protobox index tree, whose
+ * root is a global pointer at [sandbox_global + 0x3f8]:
+ *
+ *     adrp x8, =sandbox_global
+ *     ldr  x26, [x8, #0x3f8]       ; x26 = protobox index-tree root
+ *     cbz  x26, <skip>             ; null tree -> no protobox
+ *     ...walk tree by name (memcmp)...
+ *     b.eq <apply-protobox>        ; NAME MATCH -> apply protobox (deny layer)
+ *     ...no match -> fall through = no protobox
+ *
+ * We rewrite the `cbz x26, <skip>` into an unconditional `b <skip>`, so the
+ * tree is never walked, no identity ever matches, and no process is assigned
+ * a protobox profile. This is the exact 16.1 analogue of the 16.6 reference
+ * patch ("the index is looked up in one place in the execve hook; turn the
+ * cbz right after the index load into an unconditional branch to the tree-
+ * miss exit"). The process's own profile and the platform profile are
+ * untouched. The <skip> target is the benign "no protobox, continue eval"
+ * path (sets the protobox profile register to 0).
+ *
+ * Located structurally, no fixed offsets: the sandbox-global page is taken
+ * from the protobox collection global G (recovered from the
+ * "sandbox.protobox.index" sysctl string; G and the tree root share the page
+ * 0x...000). The query is the unique `ldr xM, [xN, #0x3f8]` (xN = adrp to
+ * that page) whose very next instruction is `cbz xM, T`. The boot-time tree
+ * INSERT also loads [+0x3f8], but an adrp -- not a cbz -- follows its load,
+ * so it is never matched. */
+
+static int patch_protobox(kern_t *tv) {
+    fprintf(stderr, "[protobox disable]\n");
+
+    /* 1. Recover the protobox collection global G -> sandbox-global page. */
+    uint64_t init_adrp;
+    if (find_str_adrp(tv, "sandbox.protobox.index", &init_adrp) < 0) {
+        fprintf(stderr, "  protobox sysctl init not found\n"); return -1;
+    }
+    uint64_t G = 0; int seen_strh = 0;
+    for (int i = 0; i < 24; i++) {
+        uint64_t pc = init_adrp + 4 * i;
+        uint32_t w = rd32(tv, pc);
+        if ((w & 0xffc00000) == 0x79000000 && regd(w) == 0) seen_strh = 1; /* strh w0,[xn,#imm] */
+        if (seen_strh && is_adrp(w)) {
+            uint32_t a = rd32(tv, pc + 4);
+            if (is_add_imm(a) && regn(a) == regd(w)) {
+                G = adrp_target(w, pc) + ((a >> 10) & 0xfff);
+                break;
+            }
+        }
+    }
+    if (!G) { fprintf(stderr, "  protobox global G not found\n"); return -1; }
+    uint64_t page = G & ~0xfffULL;
+    fprintf(stderr, "  sandbox global page = %#llx (G=%#llx)\n",
+            (unsigned long long)page, (unsigned long long)G);
+
+    /* 2. Find the execve-time index-tree query: adrp xN,=page (within 4 insns
+     *    before) ; ldr xM,[xN,#0x3f8] ; cbz xM,T  (cbz immediately after ldr). */
+    seg_t *S = seg_by_name(tv, "__PLK_TEXT_EXEC");
+    if (!S || !S->fs) { fprintf(stderr, "  no __PLK_TEXT_EXEC\n"); return -1; }
+    uint32_t *w = (uint32_t *)(tv->data + S->fo);
+    size_t nw = S->fs / 4;
+    uint64_t cbz_pc = 0, target = 0;
+    for (size_t i = 1; i + 1 < nw; i++) {
+        /* ldr xM,[xN,#0x3f8] */
+        if ((w[i] & 0xffc00000) != 0xf9400000) continue;
+        if (((w[i] >> 10) & 0xfff) != 0x3f8 / 8) continue;
+        unsigned xN = (w[i] >> 5) & 0x1f, xM = w[i] & 0x1f;
+        /* next insn must be cbz xM,T (64-bit, 0xb4......) */
+        uint32_t cz = w[i+1];
+        if ((cz & 0xff000000) != 0xb4000000 || (cz & 0x1f) != xM) continue;
+        /* xN must come from an adrp to the sandbox-global page within 4 insns */
+        int ok = 0;
+        for (size_t k = i; k-- > 0 && k + 4 >= i; ) {
+            if ((w[k] & 0x9f000000) == 0x90000000 && (w[k] & 0x1f) == xN) {
+                ok = adrp_target(w[k], S->vm + 4 * k) == page;
+                break;
+            }
+        }
+        if (!ok) continue;
+        cbz_pc = S->vm + 4 * (i + 1);
+        int32_t imm = (int32_t)((cz >> 5) & 0x7ffff);
+        if (imm & 0x40000) imm |= ~0x7ffff;
+        target = cbz_pc + (int64_t)imm * 4;
+        break;
+    }
+    if (!cbz_pc) { fprintf(stderr, "  protobox index-tree query not found\n"); return -1; }
+
+    /* 3. Force the lookup to miss: cbz xM,<skip>  ->  b <skip>. */
+    uint32_t old = rd32(tv, cbz_pc);
+    wr32(tv, cbz_pc, enc_b(cbz_pc, target));
+    fprintf(stderr, "  query cbz @ %#llx: %#010x -> b %#llx (force protobox miss)\n",
+            (unsigned long long)cbz_pc, old, (unsigned long long)target);
+    return 0;
+}
+
+/* ---------- main ---------- */
+
+int main(int argc, char **argv) {
+    int do_platform = 1, do_collection = 1, do_fallback = 1, do_protobox = 1;
+    const char *pos[3]; int np = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--no-platform"))        do_platform = 0;
+        else if (!strcmp(argv[i], "--no-collection")) do_collection = 0;
+        else if (!strcmp(argv[i], "--no-fallback"))   do_fallback = 0;
+        else if (!strcmp(argv[i], "--no-protobox"))   do_protobox = 0;
+        else if (!strncmp(argv[i], "--", 2)) {
+            fprintf(stderr, "unknown option: %s\n", argv[i]); return 2;
+        } else if (np < 3) pos[np++] = argv[i];
+        else { fprintf(stderr, "too many arguments\n"); return 2; }
+    }
+    if (np != 3) {
+        fprintf(stderr,
+            "usage: %s [options] <tv-kernel-in> <ios-kernel-donor> <tv-kernel-out>\n"
+            "  --no-platform    keep tvOS platform profile (System Policy) [restore-safe]\n"
+            "  --no-collection  keep tvOS builtin profile collection\n"
+            "  --no-fallback    keep tvOS unresolved-profile behaviour\n"
+            "  --no-protobox    keep tvOS protobox enforcement\n"
+            "note: the collection swap reuses the freed platform-profile span,\n"
+            "      so --no-platform implies --no-collection.\n", argv[0]);
+        return 2;
+    }
+    /* The collection swap reclaims the (now dead) platform-profile span as
+     * scratch; without the platform swap that span is still live. */
+    if (!do_platform && do_collection) {
+        fprintf(stderr, "note: --no-platform forces --no-collection\n");
+        do_collection = 0;
+    }
+
+    kern_t tv = { .path = pos[0] }, ios = { .path = pos[1] };
+    if (read_file(pos[0], &tv.data, &tv.size) < 0) return 1;
+    if (read_file(pos[1], &ios.data, &ios.size) < 0) return 1;
+    if (parse_macho(&tv) < 0 || parse_macho(&ios) < 0) return 1;
+    if (find_prelink_text(&tv) < 0 || find_prelink_text(&ios) < 0) return 1;
+
+    /* zero-fill pools for relocations */
+    build_free_list(&tv, "__PLK_TEXT_EXEC");
+    build_free_list(&tv, "__PRELINK_TEXT");
+    build_free_list(&tv, "__PRELINK_DATA");
+
+    blob_t tvb[256], iob[256];
+    int ntv = scan_blobs(&tv, tvb, 256);
+    int nio = scan_blobs(&ios, iob, 256);
+    fprintf(stderr, "tv: %d sandbox blobs, ios: %d\n", ntv, nio);
+
+    blob_t tvp, iop, tvc, ioc, tv_other;
+    if (pick_profile(&tv, tvb, ntv, &tvp) < 0 || pick_profile(&ios, iob, nio, &iop) < 0) {
+        fprintf(stderr, "platform profile not found\n"); return 1;
+    }
+    if (pick_builtin_collection(&tv, tvb, ntv, &tvc, &tv_other) < 0 ||
+        pick_builtin_collection(&ios, iob, nio, &ioc, NULL) < 0) {
+        fprintf(stderr, "builtin collection not found\n"); return 1;
+    }
+
+    fprintf(stderr, "patches: platform=%s collection=%s fallback=%s protobox=%s\n",
+            do_platform ? "yes" : "no", do_collection ? "yes" : "no",
+            do_fallback ? "yes" : "no", do_protobox ? "yes" : "no");
+
+    if (do_platform   && patch_platform_profile(&tv, &tvp, &iop, &ios) < 0) return 1;
+    if (do_collection && patch_builtin_collection(&tv, &tvc, &tvp, &tv_other, &ioc, &ios) < 0) return 1;
+    if (do_fallback   && patch_builtin_fallback(&tv) < 0) return 1;
+    if (do_protobox   && patch_protobox(&tv) < 0) return 1;
+
+    if (write_file(pos[2], tv.data, tv.size) < 0) return 1;
+    fprintf(stderr, "wrote %s (%zu bytes)\n", pos[2], tv.size);
     return 0;
 }
