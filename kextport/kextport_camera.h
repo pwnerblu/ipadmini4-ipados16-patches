@@ -9,6 +9,7 @@ static struct kext_info camera_source_surface;
 static bool camera_reference_ready;
 static struct camera_evidence {
     uint64_t source,reference,target,source_call,reference_call,source_window,reference_window;
+    size_t words;
     unsigned callers;
 } camera_evidence[64];
 static unsigned camera_evidence_count;
@@ -70,10 +71,9 @@ static bool camera_unique_window(struct code_image *c,const uint32_t *signature,
     }
     return hits==1;
 }
-static uint64_t camera_reference_binding(uint64_t value) {
+static void camera_match_callers(uint64_t value,size_t words,struct camera_evidence *out) {
     struct code_image *a=&camera_callers.code[0],*b=&camera_callers.code[1];
-    struct camera_evidence e={.source=value};
-    const size_t words=16;
+    struct camera_evidence e={.source=value,.words=words};
     for(size_t i=0;i<a->count;i++) {
         uint32_t w=a->raw[i];if((w&0xfc000000)!=0x94000000)continue;
         uint64_t pc=a->base+i*4,stub=pc+sx(w&0x3ffffff,26)*4;
@@ -103,6 +103,15 @@ static uint64_t camera_reference_binding(uint64_t value) {
         }
         if(matched)e.callers++;
     }
+    *out=e;
+}
+static uint64_t camera_reference_binding(uint64_t value) {
+    struct camera_evidence e;
+    /* 16.4's H6 reads the pixel format through an IOSurface accessor instead
+     * of the field, which cuts the common code around one caller to 12 words.
+     * Try the shorter window only when no 16-word window matched. */
+    camera_match_callers(value,16,&e);
+    if(!e.reference)camera_match_callers(value,12,&e);
     if(!e.reference)return 0;
     struct code_image *ref=&camera_surface.code[0],*dst=&camera_surface.code[1];
     if(e.reference<ref->base || (e.reference-ref->base)%4)return 0;
@@ -123,10 +132,10 @@ static void camera_reference_map(FILE *f) {
             (unsigned long long)camera_reference_kernel.len,(unsigned long long)binding_fingerprint(&camera_reference_kernel));
     for(unsigned i=0;i<camera_evidence_count;i++) {
         struct camera_evidence *e=&camera_evidence[i];
-        fprintf(f,"%s{\"source\":\"0x%llx\",\"reference\":\"0x%llx\",\"target\":\"0x%llx\",\"source_call\":\"0x%llx\",\"reference_call\":\"0x%llx\",\"source_window\":\"0x%llx\",\"reference_window\":\"0x%llx\",\"callers\":%u,\"window_words\":16}",i?",":"",
+        fprintf(f,"%s{\"source\":\"0x%llx\",\"reference\":\"0x%llx\",\"target\":\"0x%llx\",\"source_call\":\"0x%llx\",\"reference_call\":\"0x%llx\",\"source_window\":\"0x%llx\",\"reference_window\":\"0x%llx\",\"callers\":%u,\"window_words\":%zu}",i?",":"",
             (unsigned long long)e->source,(unsigned long long)e->reference,(unsigned long long)e->target,
             (unsigned long long)e->source_call,(unsigned long long)e->reference_call,
-            (unsigned long long)e->source_window,(unsigned long long)e->reference_window,e->callers);
+            (unsigned long long)e->source_window,(unsigned long long)e->reference_window,e->callers,e->words);
     }
     fprintf(f,"]}");
 }
