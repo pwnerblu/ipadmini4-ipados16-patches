@@ -7,6 +7,7 @@
  * Cross-build private imports use unique masked instruction windows, xrefs,
  * metaclass reference records and base-vtable checks. Unsupported/ambiguous
  * inputs fail without emitting a kernel. Input files are never overwritten.
+ * Build: make bin/kextport-tvos (uses the installed Capstone development files)
  *
  * Adapted from the user's pasted kextport source. Experimental: cross-major
  * private ABI compatibility is not established by instruction matching.
@@ -2929,6 +2930,7 @@ int main(int argc, char **argv) {
     char *data_end = strstr(data_content, "</data>");
 
     size_t old_b64_len = data_end - data_content;
+    size_t metadata_tail_growth = 0;
 
     /* For safety, ensure it fits. KASLR addition is small (few hundred bytes of b64) */
     if (new_b64_len <= old_b64_len) {
@@ -2961,6 +2963,15 @@ int main(int argc, char **argv) {
             data_end_abs=(size_t)(data_end-(char *)out);tail_len=pi_end_off-data_end_abs;
             null_at_end=dst_pi_max-bytes;
             printf("Compacted prelink strings before relocation-table expansion\n");
+        }
+        if (expand >= null_at_end) {
+            /* Compaction was not enough. Extend the final segment, which moves
+             * no existing bytes or VAs, then re-derive the moved pointers. */
+            size_t growth=kc_reserve_prelink_tail(&output_view,expand+KEXTPORT_PRELINK_TAIL_MIN);
+            size_t content_at=(size_t)(data_content-(char *)out),end_at=(size_t)(data_end-(char *)out);
+            out=output_view.data;dst.len=output_view.len;dst_pi_max+=growth;metadata_tail_growth+=growth;
+            data_content=(char *)out+content_at;data_end=(char *)out+end_at;
+            tail_len+=growth;null_at_end+=growth;
         }
         if (expand >= null_at_end) {
             fprintf(stderr, "Not enough space in __PRELINK_INFO for expanded KASLR table\n");
@@ -3033,6 +3044,16 @@ int main(int argc, char **argv) {
         last_array_end=array_start?(char *)xml_end(array_start)-8:NULL;
         if(!last_array_end){fprintf(stderr,"Lost prelink array during XML compaction\n");return 1;}
     }
+    if(total_insert>=space_after) {
+        /* Already-compacted metadata (every pass after the first compaction)
+         * has nothing left to give. Darwin 22.2 receivers reach this in the
+         * camera pass; extend the final segment instead of failing. */
+        size_t growth=kc_reserve_prelink_tail(&output_view,total_insert+KEXTPORT_PRELINK_TAIL_MIN);
+        size_t array_at=(size_t)(last_array_end-pi_ptr);
+        out=output_view.data;dst.len=output_view.len;dst_pi_max+=growth;metadata_tail_growth+=growth;
+        pi_ptr=(char *)out+dst_pi_off;last_array_end=pi_ptr+array_at;
+        space_after+=growth;
+    }
     if (total_insert >= space_after) {
         fprintf(stderr, "Not enough space in __PRELINK_INFO for kext entries (%zu needed, %zu available)\n",
                 total_insert, space_after);
@@ -3051,9 +3072,8 @@ int main(int argc, char **argv) {
 
     printf("Injected %zu bytes of plist entries\n", total_insert);
 
-    size_t metadata_tail_growth=0;
     if(camera) {
-        metadata_tail_growth=kc_reserve_prelink_tail(&output_view,KEXTPORT_PRELINK_TAIL_MIN);
+        metadata_tail_growth+=kc_reserve_prelink_tail(&output_view,KEXTPORT_PRELINK_TAIL_MIN);
         out=output_view.data;dst.len=output_view.len;
     }
     if(walk_headers(&output_view)!=new_header_end) {
