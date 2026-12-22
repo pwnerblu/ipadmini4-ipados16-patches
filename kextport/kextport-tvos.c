@@ -7,7 +7,6 @@
  * Cross-build private imports use unique masked instruction windows, xrefs,
  * metaclass reference records and base-vtable checks. Unsupported/ambiguous
  * inputs fail without emitting a kernel. Input files are never overwritten.
- * Build: make bin/kextport-tvos (uses the installed Capstone development files)
  *
  * Adapted from the user's pasted kextport source. Experimental: cross-major
  * private ABI compatibility is not established by instruction matching.
@@ -1169,6 +1168,11 @@ static uint64_t named_symbol(struct kernel *src,struct kernel *dst,uint64_t valu
     }
     return result;
 }
+/* Base vtables that are longer in the receiver (see kextport_hidshift.h). */
+struct vtable_growth { uint64_t src,dst; unsigned first,slots; bool shifted; };
+static struct vtable_growth vtable_growth[16];
+static unsigned nvtable_growth;
+
 /* Check the base-class ABI before accepting a vtable/metaclass record.
  * Exported slots must retain exact symbol identity and all private slots with
  * matching code must retain their indices. Private implementations can change
@@ -1177,7 +1181,7 @@ static void check_vtable(struct kernel *src,struct kernel *dst,uint64_t a,uint64
     int64_t af=vm_to_fileoff(src,a),bf=vm_to_fileoff(dst,b);
     if(af<0 || bf<0 || src->len-(uint64_t)af<16 || dst->len-(uint64_t)bf<16 ||
        u64(src->data+af) || u64(src->data+af+8) || u64(dst->data+bf) || u64(dst->data+bf+8)) { fprintf(stderr,"tvos.c:%d\n",__LINE__); exit(1); }
-    unsigned named=0,private=0,changed=0;
+    unsigned named=0,private=0,changed=0,first=0,nshift=0;
     for(unsigned j=2;j<512;j++) {
         if(src->len-(uint64_t)af<(j+1ULL)*8 || dst->len-(uint64_t)bf<(j+1ULL)*8) { fprintf(stderr,"tvos.c:%d\n",__LINE__); exit(1); }
         uint64_t x=u64(src->data+af+j*8),y=u64(dst->data+bf+j*8);
@@ -1188,6 +1192,13 @@ static void check_vtable(struct kernel *src,struct kernel *dst,uint64_t a,uint64
                 if(named<4) { fprintf(stderr,"Base vtable length mismatch with too few anchors (%u named)\n",named);exit(1); }
                 fprintf(stderr,"Base vtable length differs at +%x: src=%llx dst=%llx (truncating; %u named, %u private, %u changed)\n",
                         j*8,(unsigned long long)x,(unsigned long long)y,named,private,changed);
+                bool known=false;
+                for(unsigned i=0;i<nvtable_growth;i++)if(vtable_growth[i].src==a)known=true;
+                if(!x && !known && nvtable_growth<16)
+                    /* "shifted": one slot was inserted at first, and every later
+                     * donor slot was found exactly one slot further on. */
+                    vtable_growth[nvtable_growth++]=(struct vtable_growth){
+                        a,b,first-2,j-2,first && nshift==j-first && !u64(dst->data+bf+(j+1)*8)};
             }
             printf("  Base ABI: %u slots, %u named, %u private matches, %u changed private implementations\n",j-2,named,private,changed);
             return;
@@ -1205,15 +1216,17 @@ static void check_vtable(struct kernel *src,struct kernel *dst,uint64_t a,uint64
              * independently resolved identity is present elsewhere in this
              * destination table must retain that identity, not be replaced
              * by the unrelated method now occupying its former index. */
-            bool shifted=false;
+            bool shifted=false; unsigned to=0;
             if (oscar_enabled || audio_enabled || camera_enabled) {
                 for(unsigned k=2;k<512 && (k+1ULL)*8<=dst->len-(uint64_t)bf;k++) {
                     uint64_t v=u64(dst->data+bf+k*8);
                     if (!v) break;
-                    if (v==mapped) { shifted=true; break; }
+                    if (v==mapped) { shifted=true; to=k; break; }
                 }
             }
             if (shifted) {
+                if(!first)first=j;
+                if(to==j+1)nshift++;
                 printf("  Base ABI: method identity retained across shifted slot +%x\n",j*8);
                 continue;
             }
@@ -1411,6 +1424,8 @@ static uint32_t encode_delta(uint32_t ins, int64_t delta, unsigned bits,
 }
 
 #include "kextport_adrp.h"
+
+#include "kextport_hidshift.h"
 
 static void fixup_instructions(uint8_t *out, struct kernel *src, struct kernel *dst,
                                struct kext_info *ki, struct placement *pl) {
@@ -2837,6 +2852,11 @@ int main(int argc, char **argv) {
         for (int j = 0; j < new_count; j++)
             all_new_kaslr[total_new_kaslr++] = new_offsets[j];
         free(new_offsets);
+
+        if (oscar && !strcmp(kexts[i].short_name,"AppleOscar"))
+            total_new_kaslr += shift_oscar_hid_vtables(out, &src, &dst, ki, pl,
+                                                       dst_kt.prelink_text_base,
+                                                       all_new_kaslr + total_new_kaslr);
 
         /* Fix kmod_info */
         int64_t kmod_fo = -1;
