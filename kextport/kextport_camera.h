@@ -29,8 +29,10 @@ static void init_camera_reference(const char *path,struct kernel *src,struct ker
     struct kernel *r=&camera_reference_kernel;r->len=(size_t)size;r->data=malloc(r->len);
     if(!r->data || fread(r->data,1,r->len,f)!=r->len){fprintf(stderr,"Invalid camera reference read\n");exit(1);}
     fclose(f);select_source_slice(r);parse_kernel(r);
-    if(!has_build(r,"Darwin Kernel Version 22.1.0:")) {
-        fprintf(stderr,"Camera reference must be a Darwin 22.1.0 kernel\n");exit(1);
+    /* Any Darwin 22 release works: every import is still matched by unique
+     * code windows against the actual receiver below. */
+    if(!has_build(r,"Darwin Kernel Version 22.")) {
+        fprintf(stderr,"Camera reference must be a Darwin 22 kernel\n");exit(1);
     }
     const char *h6="com.apple.driver.AppleH6CameraInterface",*surface="com.apple.iokit.IOSurface";
     camera_image(src,h6,&camera_callers.image[0]);camera_image(r,h6,&camera_callers.image[1]);
