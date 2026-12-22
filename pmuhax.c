@@ -39,15 +39,27 @@
  * used for gpio-*-defaults device tree properties (absent on J96) and at
  * shutdown.
  *
+ * Oscar (M8) power rail ([9])
+ * --------------------------
+ * AppleD2207PMU has 23 rails (index 0..0x16); AppleD2186PMU only has 20 and
+ * its _setLDO rejects index > 0x13.  On J96 "function-oscar_power2" is
+ * 'pmuL' 0x215 (index 0x15) and "function-acc_sleep_pwr" is 0x216 (0x16).
+ * Creating an LDO function calls _setLDO once and fails if that fails, so
+ * AppleOscarCPU::start() got a NULL oscar_power2 and returned false: no
+ * AppleOscar service ever appeared.  [9] installs the complete D2207 table in
+ * the zero padding after the kext's code (there is no room after the original
+ * table), points _setLDO at it and raises the limit to 0x16.
+ *
  * Usage:
  *   cc -O2 -Wall -Wextra -o pmupatch_d2207 pmupatch_d2207.c
- *   ./pmupatch_d2207 [-n] [-k] [-K] [-B] [-G] [-v] in.raw [out.raw]
+ *   ./pmupatch_d2207 [-n] [-k] [-K] [-B] [-G] [-L] [-v] in.raw [out.raw]
  *
  *   -n  dry run
  *   -k  keep RTC/watchdog personalities (default)
  *   -K  disable RTC/watchdog personalities
  *   -B  skip 5V boost trampoline
  *   -G  skip D2207 GPIO register encoding patch
+ *   -L  skip rails 21..23 (leaves Oscar/M8 without power)
  *   -v  verbose
  */
 
@@ -108,8 +120,28 @@ static const uint8_t D2207_LDO_TABLE[240] = {
     0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x85,0x00,0x04,0x00,
 };
 
+/* Rails 21..23: present in 15.8.8 AppleD2207PMU, absent in AppleD2186PMU. */
+static const uint8_t D2207_LDO_EXTRA[36] = {
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x85,0x00,0x10,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x85,0x00,0x20,0x00, /* oscar_power2 */
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x92,0x00,0x40,0x00, /* acc_sleep_pwr */
+};
+
+/*
+ * _setLDO bound check and table address, relative to the mask anchor:
+ *   -0x20  cmp  w24, #0x13        -> #0x16
+ *   -0x1c  b.hi fail
+ *   -0x14  adrp x26, table@PAGE   -> new table
+ *   -0x10  add  x26, x26, table@PAGEOFF
+ */
+#define OFF_LDO_CMP   0x20u
+#define OFF_LDO_ADRP  0x14u
+#define INSN_CMP_OLD  0x71004f1fu
+#define INSN_CMP_NEW  0x71005b1fu
+
 #define LDO_ROWS  20
 #define LDO_BYTES (LDO_ROWS * 12)
+#define LDO_FULL_BYTES (LDO_BYTES + (int)sizeof(D2207_LDO_EXTRA))
 
 /* ── Instruction signatures ─────────────────────────────────────────────── */
 
@@ -238,6 +270,25 @@ static uint32_t arm64_b(uint64_t from, uint64_t to)
     if ((d & 3) || d < -(1LL<<27) || d >= (1LL<<27))
         die("AArch64 branch out of range/alignment");
     return 0x14000000u | ((uint32_t)((d >> 2) & 0x03ffffffu));
+}
+
+/* Encode/decode "adrp x26, page ; add x26, x26, #off". */
+static void arm64_adrp_add_x26(uint64_t pc, uint64_t to, uint32_t out[2])
+{
+    int64_t pages = (int64_t)(to >> 12) - (int64_t)(pc >> 12);
+    if (pages < -(1LL<<20) || pages >= (1LL<<20)) die("ADRP out of range");
+    uint32_t imm = (uint32_t)(pages & 0x1fffff);
+    out[0] = 0x90000000u | ((imm & 3u) << 29) | ((imm >> 2) << 5) | 26u;
+    out[1] = 0x91000000u | ((uint32_t)(to & 0xfffu) << 10) | (26u << 5) | 26u;
+}
+
+static uint64_t arm64_adrp_add_x26_target(uint64_t pc, uint32_t adrp, uint32_t add)
+{
+    if ((adrp & 0x9f00001fu) != 0x9000001au || (add & 0xffc003ffu) != 0x9100035au)
+        return 0;
+    int64_t imm = (int64_t)((((adrp >> 5) & 0x7ffffu) << 2) | ((adrp >> 29) & 3u));
+    if (imm & (1 << 20)) imm -= (1 << 21);
+    return (pc & ~0xfffULL) + (uint64_t)(imm * 4096) + ((add >> 10) & 0xfffu);
 }
 
 static size_t count_bytes(const uint8_t *hay, size_t hlen,
@@ -566,7 +617,7 @@ static int entry_text_exec(const uint8_t *buf, size_t bufsz,
 
 int main(int argc, char **argv)
 {
-    int dry=0, keep_rtc=1, no_boost=0, no_gpioenc=0, ai=1;
+    int dry=0, keep_rtc=1, no_boost=0, no_gpioenc=0, no_rails=0, ai=1;
 
     while (ai<argc && argv[ai][0]=='-' && argv[ai][1]) {
         if      (!strcmp(argv[ai],"-n")) dry=1;
@@ -574,12 +625,13 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[ai],"-K")) keep_rtc=0;
         else if (!strcmp(argv[ai],"-B")) no_boost=1;
         else if (!strcmp(argv[ai],"-G")) no_gpioenc=1;
+        else if (!strcmp(argv[ai],"-L")) no_rails=1;
         else if (!strcmp(argv[ai],"-v")) verbose=1;
         else { fprintf(stderr,"unknown option %s\n",argv[ai]); return 2; }
         ai++;
     }
     if (argc-ai<1||argc-ai>2) {
-        fprintf(stderr,"usage: %s [-n] [-k] [-K] [-B] [-G] [-v] in.raw [out.raw]\n",
+        fprintf(stderr,"usage: %s [-n] [-k] [-K] [-B] [-G] [-L] [-v] in.raw [out.raw]\n",
                 argv[0]); return 2;
     }
 
@@ -657,8 +709,8 @@ int main(int argc, char **argv)
     /* ---- D2207 GPIO register encoding blocks (inside D2186 code only) ---- */
     size_t gout_at=0, gcfg_at=0, gx_foff=0, gx_sz=0;
     int gout_done=0, gcfg_done=0;
-    if (!no_gpioenc) {
-        uint64_t gx_va=0, gx_vsz=0;
+    uint64_t gx_va=0, gx_vsz=0;
+    {
         if (!entry_text_exec(buf,(size_t)fsz,ent,elen,&gx_va,&gx_vsz))
             die("cannot locate AppleD2186PMU __TEXT_EXEC from its prelink entry");
         uint64_t fo=kva_to_foff(gx_va);
@@ -667,6 +719,8 @@ int main(int argc, char **argv)
         gx_foff=(size_t)fo; gx_sz=(size_t)gx_vsz;
         printf("[*] [8] AppleD2186PMU __TEXT_EXEC VA=0x%llx size=0x%llx\n",
                (unsigned long long)gx_va,(unsigned long long)gx_vsz);
+    }
+    if (!no_gpioenc) {
         gout_done = find_insn_block(buf,gx_foff,gx_sz,
                                     SIG_GPIO_OUT,NELEM(SIG_GPIO_OUT),
                                     GPIO_OUT_PATCH,NELEM(GPIO_OUT_PATCH),
@@ -715,6 +769,46 @@ int main(int argc, char **argv)
             die("mask anchor lost");
     }
 
+    /* ---- [9] rails 21..23: locate bound check and table reference ---- */
+    size_t ldo_cmp=0, ldo_ref=0, ldo_new=0;
+    uint64_t ldo_ref_va=0, ldo_new_va=0;
+    int rails_done=no_rails;
+    if (!no_rails) {
+        if (anchor_at<gx_foff+OFF_LDO_CMP||anchor_at>=gx_foff+gx_sz)
+            die("_setLDO is not inside AppleD2186PMU __TEXT_EXEC");
+        ldo_cmp=anchor_at-OFF_LDO_CMP;
+        ldo_ref=anchor_at-OFF_LDO_ADRP;
+        ldo_ref_va=gx_va+(ldo_ref-gx_foff);
+        if ((rd32(buf+ldo_cmp+4)&0xff00001fu)!=0x54000008u)
+            die("_setLDO bound check: b.hi not found; refusing");
+        uint64_t tva=arm64_adrp_add_x26_target(ldo_ref_va,rd32(buf+ldo_ref),
+                                               rd32(buf+ldo_ref+4));
+        uint64_t tfo=tva?kva_to_foff(tva):UINT64_MAX;
+        if (tfo==UINT64_MAX||tfo+LDO_FULL_BYTES>(uint64_t)fsz)
+            die("_setLDO table reference not decodable; refusing");
+        uint32_t cmp=rd32(buf+ldo_cmp);
+        if (cmp==INSN_CMP_NEW) {
+            if (memcmp(buf+tfo,D2207_LDO_TABLE,LDO_BYTES)||
+                memcmp(buf+tfo+LDO_BYTES,D2207_LDO_EXTRA,sizeof(D2207_LDO_EXTRA)))
+                die("rail limit raised but table is not the full D2207 table");
+            rails_done=1;
+        } else if (cmp==INSN_CMP_OLD) {
+            if (memcmp(buf+tfo,tab_done?D2207_LDO_TABLE:D2186_LDO_TABLE,LDO_BYTES))
+                die("_setLDO does not reference the expected LDO table; refusing");
+            ldo_new=(gx_foff+gx_sz+15)&~(size_t)15;
+            ldo_new_va=gx_va+(ldo_new-gx_foff);
+            if (kva_to_foff(ldo_new_va)!=ldo_new||
+                kva_to_foff(ldo_new_va+LDO_FULL_BYTES-1)!=ldo_new+LDO_FULL_BYTES-1||
+                ldo_new+LDO_FULL_BYTES>(size_t)fsz)
+                die("no mapped space for the D2207 LDO table");
+            for (size_t i=0; i<(size_t)LDO_FULL_BYTES; i++)
+                if (buf[ldo_new+i])
+                    die("space for the D2207 LDO table is not zero-filled; refusing");
+        } else {
+            die("_setLDO bound check: unexpected instruction; refusing");
+        }
+    }
+
     /*
      * Cave placement: immediately after the kext's __TEXT_EXEC.
      * The PLK_TEXT_EXEC segment has zero-fill padding after each kext's
@@ -739,6 +833,17 @@ int main(int argc, char **argv)
     size_t cave_need = (size_t)(GPIO_CAVE_GAP + 4*GPIO_CAVE_WORDS);
     if (bc + cave_need > (size_t)fsz)
         die("cave region outside file");
+    if (ldo_new && ldo_new < bc + cave_need && bc < ldo_new + LDO_FULL_BYTES) {
+        /* Both landed after the same kext: put the table behind the caves. */
+        ldo_new = (bc + cave_need + 15) & ~(size_t)15;
+        ldo_new_va = gx_va + (ldo_new - gx_foff);
+        if (kva_to_foff(ldo_new_va + LDO_FULL_BYTES - 1) !=
+            ldo_new + LDO_FULL_BYTES - 1)
+            die("no mapped space for the D2207 LDO table");
+        for (size_t i=0; i<(size_t)LDO_FULL_BYTES; i++)
+            if (buf[ldo_new+i])
+                die("space for the D2207 LDO table is not zero-filled; refusing");
+    }
 
     /* Boost patch point: anchor + OFF_BOOST_PATCH */
     size_t bp = anchor_at + OFF_BOOST_PATCH;
@@ -844,7 +949,7 @@ int main(int argc, char **argv)
     }
 
     if (plist_done&&tab_done&&n_msk==0&&n_gpio==0&&(no_boost||boost_done)&&
-        gpioenc_done) {
+        gpioenc_done&&rails_done) {
         printf("Already fully patched. Nothing to do.\n");
         free(buf); return 0;
     }
@@ -964,6 +1069,26 @@ int main(int argc, char **argv)
         }
     }
 
+    /* ---- [9] rails 21..23 ---- */
+    if (no_rails) {
+        printf("[9] -L: rails 21..23 skipped (Oscar/M8 will not start)\n");
+    } else if (rails_done) {
+        printf("[9] rails 21..23 already installed\n");
+    } else {
+        uint32_t ref[2];
+        arm64_adrp_add_x26(ldo_ref_va,ldo_new_va,ref);
+        memcpy(buf+ldo_new,D2207_LDO_TABLE,LDO_BYTES);
+        memcpy(buf+ldo_new+LDO_BYTES,D2207_LDO_EXTRA,sizeof(D2207_LDO_EXTRA));
+        wr32(buf+ldo_ref,ref[0]);
+        wr32(buf+ldo_ref+4,ref[1]);
+        wr32(buf+ldo_cmp,INSN_CMP_NEW);
+        printf("[9] rails 21..23: table @file+0x%zx VA=0x%llx, limit 0x13 -> 0x16\n",
+               ldo_new,(unsigned long long)ldo_new_va);
+        if (arm64_adrp_add_x26_target(ldo_ref_va,rd32(buf+ldo_ref),
+                                      rd32(buf+ldo_ref+4))!=ldo_new_va)
+            die("post-patch: LDO table reference verification failed");
+    }
+
     /* ---- post-patch verification ---- */
     if (count_bytes(buf,(size_t)fsz,D2207_LDO_TABLE,LDO_BYTES,NULL)<1)
         die("post-patch: D2207 LDO table not present");
@@ -1000,11 +1125,13 @@ int main(int argc, char **argv)
             die("post-patch: D2207 GPIO encoding verification failed");
     }
 
-    printf("Verified: pmu,d2207 match, D2207 LDO table, masks, GPIO guard%s%s.\n",
-           no_boost?"":", 5V boost", no_gpioenc?"":", D2207 GPIO encoding");
-    printf("\nLimits: ldo21+ rejected; 5V boost is set-only; D2207 backlight/"
+    printf("Verified: pmu,d2207 match, D2207 LDO table, masks, GPIO guard%s%s%s.\n",
+           no_boost?"":", 5V boost", no_gpioenc?"":", D2207 GPIO encoding",
+           no_rails?"":", rails 21..23");
+    printf("\nLimits: %s5V boost is set-only; D2207 backlight/"
            "WLED/LCM, IDAC, and charger input-current code remain absent;\n"
-           "       GPIO bulk read/write still uses the D2186 42-byte layout.\n");
+           "       GPIO bulk read/write still uses the D2186 42-byte layout.\n",
+           no_rails?"ldo21+ rejected; ":"");
 
     if (dry) {
         printf("Dry run; nothing written.\n");
