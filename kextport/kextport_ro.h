@@ -49,6 +49,113 @@ static void assign_ro_group(struct placement *p,unsigned first,unsigned pages,
     }
     if(offset!=count || used!=bytes) { fprintf(stderr,"ro.h:%d exit\n",__LINE__); exit(1); }
 }
+/* Place every unassigned object. Returns false, leaving *p and pool partly
+ * consumed, when an object fits no remaining extent; the caller restores them. */
+static bool fill_readonly(struct placement *p,struct gap *pool,int npool,uint64_t single_min,
+                          uint64_t *failed_need,uint64_t *failed_largest) {
+    /* Hybrid fill:
+     *  1) Place any truly-large page (>= single_min) individually, biggest first.
+     *     Only pages that will not share a group with neighbours anyway
+     *     are singled out; the rest are left to run-packing.
+     *  2) Pack remaining contiguous runs greedily into the largest gap.
+     *     Runs minimise group count, keeping the header footprint small.
+     *  3) Any still-unassigned singleton gets its own slot. */
+    for(;;) {
+        unsigned pick=(unsigned)-1;uint64_t bigsize=0;
+        for(unsigned i=0;i<p->nro;i++)if(!p->ro[i].assigned) {
+            uint64_t sz=p->ro[i].hi-p->ro[i].lo;
+            if(sz<single_min)continue;
+            if(sz>bigsize){bigsize=sz;pick=i;}
+        }
+        if(pick==(unsigned)-1)break;
+        uint64_t largest=0;for(int j=0;j<npool;j++)if(pool[j].size>largest)largest=pool[j].size;
+        uint64_t need=p->ro[pick].hi-p->ro[pick].lo;
+        if(need+15>largest){
+            *failed_need=need;*failed_largest=largest;return false;
+        }
+        assign_ro_group(p,pick,1,pool,npool,false);
+    }
+    for(unsigned i=0;i<p->nro;i++)if(!p->ro[i].assigned) {
+        unsigned run=1;
+        while(i+run<p->nro && !p->ro[i+run].assigned && p->ro[i+run].lo==p->ro[i+run-1].hi)run++;
+        uint64_t largest=0;for(int j=0;j<npool;j++)if(pool[j].size>largest)largest=pool[j].size;
+        unsigned fit=0;uint64_t bytes=0;
+        while(fit<run) {
+            struct ro_page *r=&p->ro[i+fit];uint64_t next=bytes+r->hi-r->lo;
+            if(next+15>largest)break;
+            bytes=next;fit++;
+        }
+        if(fit) {
+            run=fit;
+            assign_ro_group(p,i,run,pool,npool,false);
+        }
+    }
+    for(unsigned i=0;i<p->nro;i++)if(!p->ro[i].assigned) {
+        uint64_t largest=0;for(int j=0;j<npool;j++)if(pool[j].size>largest)largest=pool[j].size;
+        uint64_t need=p->ro[i].hi-p->ro[i].lo;
+        if(need+15>largest){
+            *failed_need=need;*failed_largest=largest;return false;
+        }
+        assign_ro_group(p,i,1,pool,npool,false);
+    }
+    return true;
+}
+/* plan_readonly cuts between the two zero words that head a vtable. That is
+ * harmless while neighbours share a mapping, but code may load the header
+ * address and add 16 later, so move such cuts in front of the header before
+ * packing the pieces apart. */
+static void keep_vtable_headers(struct kernel *src,struct placement *p) {
+    for(unsigned i=0;i+1<p->nro;i++) {
+        struct ro_page *a=&p->ro[i],*b=&p->ro[i+1];
+        if(a->assigned || b->assigned || a->hi!=b->lo || a->hi-a->lo<=8 || b->source!=b->lo)continue;
+        int64_t f=vm_to_fileoff(src,b->lo-8);
+        uint64_t head[2];
+        if(f<0 || src->len-(uint64_t)f<sizeof(head))continue;
+        memcpy(head,src->data+f,sizeof(head));
+        if(head[0] || head[1])continue;
+        a->hi-=8;b->lo-=8;b->source-=8;
+    }
+}
+/* The default packing keeps runs of small objects together. On a tight pool
+ * that can strand space in pieces smaller than the last objects although the
+ * total suffices. Only then, retry from the same starting state while placing
+ * progressively smaller objects individually, and keep the plan with the
+ * fewest mappings since each one costs header space. */
+static void fill_readonly_or_exit(struct kernel *src,const char *bundle_id,struct placement *p,struct gap *pool,int npool) {
+    size_t pool_bytes=(size_t)npool*sizeof(*pool);
+    struct placement *start=malloc(sizeof(*p)),*best=malloc(sizeof(*p));
+    struct gap *start_pool=malloc(pool_bytes+1),*best_pool=malloc(pool_bytes+1);
+    if(!start || !best || !start_pool || !best_pool){perror("malloc");exit(1);}
+    *start=*p;memcpy(start_pool,pool,pool_bytes);
+    uint64_t need=0,largest=0;
+    if(!fill_readonly(p,pool,npool,2048,&need,&largest)) {
+        uint64_t limit=2049,best_limit=0;
+        keep_vtable_headers(src,start);
+        for(;;) {
+            uint64_t next=0;
+            for(unsigned i=0;i<start->nro;i++)if(!start->ro[i].assigned) {
+                uint64_t size=start->ro[i].hi-start->ro[i].lo;
+                if(size<limit && size>next)next=size;
+            }
+            if(!next)break;
+            limit=next;
+            *p=*start;memcpy(pool,start_pool,pool_bytes);
+            uint64_t n,l;
+            if(fill_readonly(p,pool,npool,limit,&n,&l) && (!best_limit || p->ngroups<best->ngroups)) {
+                *best=*p;memcpy(best_pool,pool,pool_bytes);best_limit=limit;
+            }
+        }
+        if(!best_limit) {
+            fprintf(stderr,"Exhausted read-only fragments [%s]: page size=%llu largest_pool=%llu\n",
+                bundle_id,(unsigned long long)need,(unsigned long long)largest);
+            exit(1);
+        }
+        *p=*best;memcpy(pool,best_pool,pool_bytes);
+        printf("Repacked %s read-only payload: objects of %llu bytes or more placed individually\n",
+            bundle_id,(unsigned long long)best_limit);
+    }
+    free(start);free(best);free(start_pool);free(best_pool);
+}
 static void plan_readonly(struct kernel *src,struct kext_info *ki,struct placement *p,
                           struct gap *pool,int npool,bool fill) {
     if(!fill) {
@@ -128,55 +235,7 @@ static void plan_readonly(struct kernel *src,struct kext_info *ki,struct placeme
     }
     return;
     }
-    /* Hybrid fill:
-     *  1) Place any truly-large page (>=2 KB) individually, biggest first.
-     *     Only pages that will not share a group with neighbours anyway
-     *     are singled out; the rest are left to run-packing.
-     *  2) Pack remaining contiguous runs greedily into the largest gap.
-     *     Runs minimise group count, keeping the header footprint small.
-     *  3) Any still-unassigned singleton gets its own slot. */
-    for(;;) {
-        unsigned pick=(unsigned)-1;uint64_t bigsize=0;
-        for(unsigned i=0;i<p->nro;i++)if(!p->ro[i].assigned) {
-            uint64_t sz=p->ro[i].hi-p->ro[i].lo;
-            if(sz<2048)continue;
-            if(sz>bigsize){bigsize=sz;pick=i;}
-        }
-        if(pick==(unsigned)-1)break;
-        uint64_t largest=0;for(int j=0;j<npool;j++)if(pool[j].size>largest)largest=pool[j].size;
-        uint64_t need=p->ro[pick].hi-p->ro[pick].lo;
-        if(need+15>largest){
-            fprintf(stderr,"Exhausted read-only fragments [%s]: page size=%llu largest_pool=%llu\n",
-                ki->bundle_id,(unsigned long long)need,(unsigned long long)largest);
-            exit(1);
-        }
-        assign_ro_group(p,pick,1,pool,npool,false);
-    }
-    for(unsigned i=0;i<p->nro;i++)if(!p->ro[i].assigned) {
-        unsigned run=1;
-        while(i+run<p->nro && !p->ro[i+run].assigned && p->ro[i+run].lo==p->ro[i+run-1].hi)run++;
-        uint64_t largest=0;for(int j=0;j<npool;j++)if(pool[j].size>largest)largest=pool[j].size;
-        unsigned fit=0;uint64_t bytes=0;
-        while(fit<run) {
-            struct ro_page *r=&p->ro[i+fit];uint64_t next=bytes+r->hi-r->lo;
-            if(next+15>largest)break;
-            bytes=next;fit++;
-        }
-        if(fit) {
-            run=fit;
-            assign_ro_group(p,i,run,pool,npool,false);
-        }
-    }
-    for(unsigned i=0;i<p->nro;i++)if(!p->ro[i].assigned) {
-        uint64_t largest=0;for(int j=0;j<npool;j++)if(pool[j].size>largest)largest=pool[j].size;
-        uint64_t need=p->ro[i].hi-p->ro[i].lo;
-        if(need+15>largest){
-            fprintf(stderr,"Exhausted read-only fragments [%s]: page size=%llu largest_pool=%llu\n",
-                ki->bundle_id,(unsigned long long)need,(unsigned long long)largest);
-            exit(1);
-        }
-        assign_ro_group(p,i,1,pool,npool,false);
-    }
+    fill_readonly_or_exit(src,ki->bundle_id,p,pool,npool);
     printf("Planned %s read-only payload: %u pages, %u mappings\n",ki->bundle_id,p->nro,p->ngroups);
 }
 static void reserve_ro_text(struct placement *p,struct gap *pool,int npool) {
