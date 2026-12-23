@@ -1347,6 +1347,8 @@ static uint64_t resolve_private(struct kernel *src,struct kernel *dst,uint64_t v
             }
         }
     }
+    /* The function itself changed; follow H6's own call to it instead. */
+    if(!result && camera_enabled)result=camera_reference_binding(value);
     if(result) {
         if(nbindings==4096) { fprintf(stderr,"tvos.c:%d\n",__LINE__); exit(1); }
         bindings[nbindings].src=value;bindings[nbindings++].dst=result;
@@ -1879,6 +1881,46 @@ static int run_combined(int argc, char **argv) {
     return 0;
 }
 
+static const struct { const char *bid, *sn; } usb_list[] = {
+    { "com.apple.driver.AppleUSBMike",                  "AppleUSBMike" },
+    { "com.apple.driver.AppleIDAMInterface",            "AppleIDAMInterface" },
+    { "com.apple.driver.AppleUSBEthernetDevice",        "AppleUSBEthernetDevice" },
+    { "com.apple.driver.AppleUSBAudio",                 "AppleUSBAudio" },
+    { "com.apple.driver.AppleUSBDeviceAudioController", "AppleUSBDeviceAudioController" },
+};
+
+/* Bytes to add to __PRELINK_DATA for the USB batch. Its largest gap backs the
+ * grafted read-only payloads, and the other fragments shrink as the receiver
+ * kernel grows, so size it from the actual shortfall. The need counts donor
+ * headers that are later stripped, which leaves slack for fragmentation. */
+static uint64_t usb_data_growth(struct kernel *src,struct kernel *dst,uint64_t minimum) {
+    uint64_t need=0,pool=0,largest=0,off,max;
+    char *plist=find_prelink_info(src,&off,&max);
+    if(!plist)return minimum;
+    for(unsigned i=0;i<sizeof(usb_list)/sizeof(usb_list[0]);i++) {
+        static struct kext_info ki;memset(&ki,0,sizeof(ki));
+        if(!find_kext_in_plist(plist,usb_list[i].bid,&ki.load_addr,&ki.size,&ki.source_addr,&ki.kmod_info_addr))
+            return minimum; /* reported by the normal donor lookup */
+        parse_kext_segs(src,ki.load_addr,&ki);
+        for(int s=0;s<ki.nseg;s++)
+            if(!strcmp(ki.segs[s].name,"__TEXT") || !strcmp(ki.segs[s].name,"__DATA_CONST"))need+=ki.segs[s].filesize;
+    }
+    static struct gap gaps[MAX_GAPS];
+    const char *shared[]={"__DATA_CONST","__PLK_DATA_CONST"};
+    for(unsigned i=0;i<2;i++) {
+        int n=find_gaps(dst,shared[i],0x08,gaps,MAX_GAPS);
+        for(int j=0;j<n;j++)pool+=gaps[j].size;
+    }
+    int n=find_gaps(dst,"__PRELINK_DATA",0x40,gaps,MAX_GAPS);
+    for(int j=0;j<n;j++)if(gaps[j].size>largest)largest=gaps[j].size;
+    pool+=largest;
+    uint64_t growth=minimum;
+    while(pool+growth<need)growth+=0x4000;
+    printf("USB read-only need: %llu bytes, receiver offers %llu + %llu grown\n",
+           (unsigned long long)need,(unsigned long long)pool,(unsigned long long)growth);
+    return growth;
+}
+
 int main(int argc, char **argv) {
     /* Combined-donor mode: <tvos> <mini4_15> <ipad5_16> <output> [opts].
      * Detected when 4 positional arguments are provided and none of them is a
@@ -2047,7 +2089,7 @@ int main(int argc, char **argv) {
         } else {
             uint64_t E = 0x80000;  /* +512 KB __PLK_TEXT_EXEC */
             uint64_t P = 0x40000;  /* +256 KB __PRELINK_TEXT */
-            uint64_t D = 0x10000;  /* +64  KB __PRELINK_DATA */
+            uint64_t D = usb_data_growth(&src,&dst,0x10000); /* at least +64 KB __PRELINK_DATA */
             uint64_t I = 0x10000;  /* +64  KB __PRELINK_INFO */
             printf("kc_expand: +%llx PLK_TEXT_EXEC / +%llx PRELINK_TEXT / +%llx PRELINK_DATA / +%llx PRELINK_INFO\n",
                    (unsigned long long)E,(unsigned long long)P,(unsigned long long)D,(unsigned long long)I);
@@ -2138,13 +2180,6 @@ int main(int argc, char **argv) {
             /* All USB drivers come from this one iPad5thgen donor. Receiver
              * expansion above provides contiguous RX and header capacity for
              * AppleUSBAudio; the controller's dependency is in this batch. */
-            const struct { const char *bid, *sn; } usb_list[] = {
-                { "com.apple.driver.AppleUSBMike",                  "AppleUSBMike" },
-                { "com.apple.driver.AppleIDAMInterface",            "AppleIDAMInterface" },
-                { "com.apple.driver.AppleUSBEthernetDevice",        "AppleUSBEthernetDevice" },
-                { "com.apple.driver.AppleUSBAudio",                 "AppleUSBAudio" },
-                { "com.apple.driver.AppleUSBDeviceAudioController", "AppleUSBDeviceAudioController" },
-            };
             for (unsigned i=0; i<sizeof(usb_list)/sizeof(usb_list[0]); i++) {
                 char needle[128]; snprintf(needle, sizeof(needle), "<string>%s</string>", usb_list[i].bid);
                 if (strstr(existing, needle)) {
