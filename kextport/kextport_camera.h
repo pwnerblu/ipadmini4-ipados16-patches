@@ -1,11 +1,22 @@
-/* Cross-version IOSurface imports are identified through the same H6 caller
- * in a Darwin 22 reference kernel, then through unchanged IOSurface code in
- * that reference and the receiver. No instance-field offsets are guessed or
+/* Cross-version imports are identified through the same H6 caller in a
+ * Darwin 22 reference kernel, then through unchanged provider code (IOSurface,
+ * corecrypto) in that reference and the receiver. No instance-field offsets are guessed or
  * masked: the Darwin 22 implementation operates on Darwin 22 objects. */
 static struct kernel camera_reference_kernel;
 static struct kernel *camera_source_kernel;
-static struct dependency camera_callers, camera_surface;
-static struct kext_info camera_source_surface;
+static struct dependency camera_callers;
+/* Kexts whose private functions H6 calls. "only" providers are resolved solely
+ * by this route; the others fall back to it when direct matching fails, e.g.
+ * corecrypto in 16.6, whose digest functions gained a timing-mode wrapper. */
+static struct camera_provider {
+    const char *bundle;
+    bool only;
+    struct kext_info source;
+    struct dependency code; /* [0] reference, [1] receiver */
+} camera_providers[]={
+    {.bundle="com.apple.iokit.IOSurface",.only=true},
+    {.bundle="com.apple.kec.corecrypto"},
+};
 static bool camera_reference_ready;
 static struct camera_evidence {
     uint64_t source,reference,target,source_call,reference_call,source_window,reference_window;
@@ -35,23 +46,35 @@ static void init_camera_reference(const char *path,struct kernel *src,struct ker
     if(!has_build(r,"Darwin Kernel Version 22.")) {
         fprintf(stderr,"Camera reference must be a Darwin 22 kernel\n");exit(1);
     }
-    const char *h6="com.apple.driver.AppleH6CameraInterface",*surface="com.apple.iokit.IOSurface";
+    const char *h6="com.apple.driver.AppleH6CameraInterface";
     camera_image(src,h6,&camera_callers.image[0]);camera_image(r,h6,&camera_callers.image[1]);
     private_code_image(src,&camera_callers.image[0],&camera_callers.code[0]);
     private_code_image(r,&camera_callers.image[1],&camera_callers.code[1]);
-    camera_image(src,surface,&camera_source_surface);
-    camera_image(r,surface,&camera_surface.image[0]);camera_image(dst,surface,&camera_surface.image[1]);
-    private_code_image(r,&camera_surface.image[0],&camera_surface.code[0]);
-    private_code_image(dst,&camera_surface.image[1],&camera_surface.code[1]);
+    for(size_t i=0;i<sizeof(camera_providers)/sizeof(camera_providers[0]);i++) {
+        struct camera_provider *p=&camera_providers[i];
+        camera_image(src,p->bundle,&p->source);
+        camera_image(r,p->bundle,&p->code.image[0]);camera_image(dst,p->bundle,&p->code.image[1]);
+        private_code_image(r,&p->code.image[0],&p->code.code[0]);
+        private_code_image(dst,&p->code.image[1],&p->code.code[1]);
+    }
     camera_source_kernel=src;camera_reference_ready=true;
 }
-static bool camera_reference_owns(uint64_t value) {
-    if(!camera_enabled || !camera_reference_ready)return false;
-    for(int i=0;i<camera_source_surface.nseg;i++) {
-        struct seg_info *s=&camera_source_surface.segs[i];
+static bool camera_exec_owns(const struct kext_info *image,uint64_t value) {
+    for(int i=0;i<image->nseg;i++) {
+        const struct seg_info *s=&image->segs[i];
         if(!strcmp(s->name,"__TEXT_EXEC") && value>=s->vmaddr && value-s->vmaddr<s->filesize)return true;
     }
     return false;
+}
+static struct camera_provider *camera_provider_for(uint64_t value) {
+    if(!camera_enabled || !camera_reference_ready)return NULL;
+    for(size_t i=0;i<sizeof(camera_providers)/sizeof(camera_providers[0]);i++)
+        if(camera_exec_owns(&camera_providers[i].source,value))return &camera_providers[i];
+    return NULL;
+}
+static bool camera_reference_owns(uint64_t value) {
+    struct camera_provider *p=camera_provider_for(value);
+    return p && p->only;
 }
 static uint64_t camera_stub_import(struct kernel *k,uint64_t pc) {
     int64_t f=vm_to_fileoff(k,pc);
@@ -71,7 +94,7 @@ static bool camera_unique_window(struct code_image *c,const uint32_t *signature,
     }
     return hits==1;
 }
-static void camera_match_callers(uint64_t value,size_t words,struct camera_evidence *out) {
+static void camera_match_callers(struct camera_provider *p,uint64_t value,size_t words,struct camera_evidence *out) {
     struct code_image *a=&camera_callers.code[0],*b=&camera_callers.code[1];
     struct camera_evidence e={.source=value,.words=words};
     for(size_t i=0;i<a->count;i++) {
@@ -88,13 +111,7 @@ static void camera_match_callers(uint64_t value,size_t words,struct camera_evide
             if((rw&0xfc000000)!=0x94000000)continue;
             uint64_t rpc=b->base+j*4,rstub=rpc+sx(rw&0x3ffffff,26)*4;
             uint64_t imported=camera_stub_import(&camera_reference_kernel,rstub);
-            if(!imported)continue;
-            bool surface=false;
-            for(int k=0;k<camera_surface.image[0].nseg;k++) {
-                struct seg_info *seg=&camera_surface.image[0].segs[k];
-                if(!strcmp(seg->name,"__TEXT_EXEC") && imported>=seg->vmaddr && imported-seg->vmaddr<seg->filesize)surface=true;
-            }
-            if(!surface)continue;
+            if(!imported || !camera_exec_owns(&p->code.image[0],imported))continue;
             agree(&e.reference,imported);matched=true;
             if(!e.source_call) {
                 e.source_call=pc;e.reference_call=rpc;
@@ -106,14 +123,16 @@ static void camera_match_callers(uint64_t value,size_t words,struct camera_evide
     *out=e;
 }
 static uint64_t camera_reference_binding(uint64_t value) {
+    struct camera_provider *p=camera_provider_for(value);
+    if(!p)return 0;
     struct camera_evidence e;
     /* 16.4's H6 reads the pixel format through an IOSurface accessor instead
      * of the field, which cuts the common code around one caller to 12 words.
      * Try the shorter window only when no 16-word window matched. */
-    camera_match_callers(value,16,&e);
-    if(!e.reference)camera_match_callers(value,12,&e);
+    camera_match_callers(p,value,16,&e);
+    if(!e.reference)camera_match_callers(p,value,12,&e);
     if(!e.reference)return 0;
-    struct code_image *ref=&camera_surface.code[0],*dst=&camera_surface.code[1];
+    struct code_image *ref=&p->code.code[0],*dst=&p->code.code[1];
     if(e.reference<ref->base || (e.reference-ref->base)%4)return 0;
     size_t index=(e.reference-ref->base)/4,own=0,other=0;
     const size_t helper_words=64;
