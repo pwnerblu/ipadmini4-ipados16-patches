@@ -7,6 +7,7 @@
  * Cross-build private imports use unique masked instruction windows, xrefs,
  * metaclass reference records and base-vtable checks. Unsupported/ambiguous
  * inputs fail without emitting a kernel. Input files are never overwritten.
+ * Build: make bin/kextport-tvos (uses the installed Capstone development files)
  *
  * Adapted from the user's pasted kextport source. Experimental: cross-major
  * private ABI compatibility is not established by instruction matching.
@@ -1346,6 +1347,8 @@ static uint64_t resolve_private(struct kernel *src,struct kernel *dst,uint64_t v
             }
         }
     }
+    /* The function itself changed; follow H6's own call to it instead. */
+    if(!result && camera_enabled)result=camera_reference_binding(value);
     if(result) {
         if(nbindings==4096) { fprintf(stderr,"tvos.c:%d\n",__LINE__); exit(1); }
         bindings[nbindings].src=value;bindings[nbindings++].dst=result;
@@ -1878,6 +1881,46 @@ static int run_combined(int argc, char **argv) {
     return 0;
 }
 
+static const struct { const char *bid, *sn; } usb_list[] = {
+    { "com.apple.driver.AppleUSBMike",                  "AppleUSBMike" },
+    { "com.apple.driver.AppleIDAMInterface",            "AppleIDAMInterface" },
+    { "com.apple.driver.AppleUSBEthernetDevice",        "AppleUSBEthernetDevice" },
+    { "com.apple.driver.AppleUSBAudio",                 "AppleUSBAudio" },
+    { "com.apple.driver.AppleUSBDeviceAudioController", "AppleUSBDeviceAudioController" },
+};
+
+/* Bytes to add to __PRELINK_DATA for the USB batch. Its largest gap backs the
+ * grafted read-only payloads, and the other fragments shrink as the receiver
+ * kernel grows, so size it from the actual shortfall. The need counts donor
+ * headers that are later stripped, which leaves slack for fragmentation. */
+static uint64_t usb_data_growth(struct kernel *src,struct kernel *dst,uint64_t minimum) {
+    uint64_t need=0,pool=0,largest=0,off,max;
+    char *plist=find_prelink_info(src,&off,&max);
+    if(!plist)return minimum;
+    for(unsigned i=0;i<sizeof(usb_list)/sizeof(usb_list[0]);i++) {
+        static struct kext_info ki;memset(&ki,0,sizeof(ki));
+        if(!find_kext_in_plist(plist,usb_list[i].bid,&ki.load_addr,&ki.size,&ki.source_addr,&ki.kmod_info_addr))
+            return minimum; /* reported by the normal donor lookup */
+        parse_kext_segs(src,ki.load_addr,&ki);
+        for(int s=0;s<ki.nseg;s++)
+            if(!strcmp(ki.segs[s].name,"__TEXT") || !strcmp(ki.segs[s].name,"__DATA_CONST"))need+=ki.segs[s].filesize;
+    }
+    static struct gap gaps[MAX_GAPS];
+    const char *shared[]={"__DATA_CONST","__PLK_DATA_CONST"};
+    for(unsigned i=0;i<2;i++) {
+        int n=find_gaps(dst,shared[i],0x08,gaps,MAX_GAPS);
+        for(int j=0;j<n;j++)pool+=gaps[j].size;
+    }
+    int n=find_gaps(dst,"__PRELINK_DATA",0x40,gaps,MAX_GAPS);
+    for(int j=0;j<n;j++)if(gaps[j].size>largest)largest=gaps[j].size;
+    pool+=largest;
+    uint64_t growth=minimum;
+    while(pool+growth<need)growth+=0x4000;
+    printf("USB read-only need: %llu bytes, receiver offers %llu + %llu grown\n",
+           (unsigned long long)need,(unsigned long long)pool,(unsigned long long)growth);
+    return growth;
+}
+
 int main(int argc, char **argv) {
     /* Combined-donor mode: <tvos> <mini4_15> <ipad5_16> <output> [opts].
      * Detected when 4 positional arguments are provided and none of them is a
@@ -2046,7 +2089,7 @@ int main(int argc, char **argv) {
         } else {
             uint64_t E = 0x80000;  /* +512 KB __PLK_TEXT_EXEC */
             uint64_t P = 0x40000;  /* +256 KB __PRELINK_TEXT */
-            uint64_t D = 0x10000;  /* +64  KB __PRELINK_DATA */
+            uint64_t D = usb_data_growth(&src,&dst,0x10000); /* at least +64 KB __PRELINK_DATA */
             uint64_t I = 0x10000;  /* +64  KB __PRELINK_INFO */
             printf("kc_expand: +%llx PLK_TEXT_EXEC / +%llx PRELINK_TEXT / +%llx PRELINK_DATA / +%llx PRELINK_INFO\n",
                    (unsigned long long)E,(unsigned long long)P,(unsigned long long)D,(unsigned long long)I);
@@ -2137,13 +2180,6 @@ int main(int argc, char **argv) {
             /* All USB drivers come from this one iPad5thgen donor. Receiver
              * expansion above provides contiguous RX and header capacity for
              * AppleUSBAudio; the controller's dependency is in this batch. */
-            const struct { const char *bid, *sn; } usb_list[] = {
-                { "com.apple.driver.AppleUSBMike",                  "AppleUSBMike" },
-                { "com.apple.driver.AppleIDAMInterface",            "AppleIDAMInterface" },
-                { "com.apple.driver.AppleUSBEthernetDevice",        "AppleUSBEthernetDevice" },
-                { "com.apple.driver.AppleUSBAudio",                 "AppleUSBAudio" },
-                { "com.apple.driver.AppleUSBDeviceAudioController", "AppleUSBDeviceAudioController" },
-            };
             for (unsigned i=0; i<sizeof(usb_list)/sizeof(usb_list[0]); i++) {
                 char needle[128]; snprintf(needle, sizeof(needle), "<string>%s</string>", usb_list[i].bid);
                 if (strstr(existing, needle)) {
@@ -2929,6 +2965,7 @@ int main(int argc, char **argv) {
     char *data_end = strstr(data_content, "</data>");
 
     size_t old_b64_len = data_end - data_content;
+    size_t metadata_tail_growth = 0;
 
     /* For safety, ensure it fits. KASLR addition is small (few hundred bytes of b64) */
     if (new_b64_len <= old_b64_len) {
@@ -2961,6 +2998,15 @@ int main(int argc, char **argv) {
             data_end_abs=(size_t)(data_end-(char *)out);tail_len=pi_end_off-data_end_abs;
             null_at_end=dst_pi_max-bytes;
             printf("Compacted prelink strings before relocation-table expansion\n");
+        }
+        if (expand >= null_at_end) {
+            /* Compaction was not enough. Extend the final segment, which moves
+             * no existing bytes or VAs, then re-derive the moved pointers. */
+            size_t growth=kc_reserve_prelink_tail(&output_view,expand+KEXTPORT_PRELINK_TAIL_MIN);
+            size_t content_at=(size_t)(data_content-(char *)out),end_at=(size_t)(data_end-(char *)out);
+            out=output_view.data;dst.len=output_view.len;dst_pi_max+=growth;metadata_tail_growth+=growth;
+            data_content=(char *)out+content_at;data_end=(char *)out+end_at;
+            tail_len+=growth;null_at_end+=growth;
         }
         if (expand >= null_at_end) {
             fprintf(stderr, "Not enough space in __PRELINK_INFO for expanded KASLR table\n");
@@ -3033,6 +3079,16 @@ int main(int argc, char **argv) {
         last_array_end=array_start?(char *)xml_end(array_start)-8:NULL;
         if(!last_array_end){fprintf(stderr,"Lost prelink array during XML compaction\n");return 1;}
     }
+    if(total_insert>=space_after) {
+        /* Already-compacted metadata (every pass after the first compaction)
+         * has nothing left to give. Darwin 22.2 receivers reach this in the
+         * camera pass; extend the final segment instead of failing. */
+        size_t growth=kc_reserve_prelink_tail(&output_view,total_insert+KEXTPORT_PRELINK_TAIL_MIN);
+        size_t array_at=(size_t)(last_array_end-pi_ptr);
+        out=output_view.data;dst.len=output_view.len;dst_pi_max+=growth;metadata_tail_growth+=growth;
+        pi_ptr=(char *)out+dst_pi_off;last_array_end=pi_ptr+array_at;
+        space_after+=growth;
+    }
     if (total_insert >= space_after) {
         fprintf(stderr, "Not enough space in __PRELINK_INFO for kext entries (%zu needed, %zu available)\n",
                 total_insert, space_after);
@@ -3051,9 +3107,8 @@ int main(int argc, char **argv) {
 
     printf("Injected %zu bytes of plist entries\n", total_insert);
 
-    size_t metadata_tail_growth=0;
     if(camera) {
-        metadata_tail_growth=kc_reserve_prelink_tail(&output_view,KEXTPORT_PRELINK_TAIL_MIN);
+        metadata_tail_growth+=kc_reserve_prelink_tail(&output_view,KEXTPORT_PRELINK_TAIL_MIN);
         out=output_view.data;dst.len=output_view.len;
     }
     if(walk_headers(&output_view)!=new_header_end) {

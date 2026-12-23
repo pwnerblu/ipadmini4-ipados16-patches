@@ -6,7 +6,7 @@
  *
  * Raw Mach-O prelinked kernelcaches. No fixed offsets, no UUID check.
  *
- * How things are located (works on tvOS and iOS 16.1):
+ * How things are located (works on tvOS and iOS 16.1 / 16.2):
  *
  *   A "sandbox blob getter" is a short code sequence that materialises a
  *   (pointer, size) pair for a sandbox profile or collection:
@@ -30,7 +30,8 @@
  *
  * Placement:
  *   - The donor platform profile is dropped into a __PLK_TEXT_EXEC zero
- *     run and the getter retargeted.
+ *     run and the getter retargeted. Relocated blocks use the same runs,
+ *     then the zero tail of __PRELINK_TEXT.
  *   - The donor builtin collection is large and must be contiguous &
  *     resident, so we reclaim the contiguous __PRELINK_TEXT span that the
  *     tvOS platform profile + builtin collection occupy, relocating out
@@ -50,6 +51,7 @@
 
 #define LC_SEGMENT_64 0x19
 #define MAX_SEGS      32
+#define MAX_RUNS      256
 
 typedef struct {
     char     name[17];
@@ -65,7 +67,7 @@ typedef struct {
     uint64_t   plk_text_vm, plk_text_sz;    /* __PRELINK_TEXT */
 
     /* zero-fill free list (built once, consumed by alloc) */
-    struct { uint64_t vm; size_t len; } runs[256];
+    struct { uint64_t vm; size_t len; } runs[MAX_RUNS];
     int nruns;
 } kern_t;
 
@@ -293,7 +295,8 @@ static void build_free_list(kern_t *K, const char *segname) {
     if (!S || !S->fs) return;
     uint8_t *p = K->data + S->fo;
     size_t sz = S->fs, i = 0;
-    while (i < sz && K->nruns < 256) {
+    /* leave one entry for add_prelink_text_tail() */
+    while (i < sz && K->nruns < MAX_RUNS - 1) {
         if (p[i] == 0) {
             size_t j = i;
             while (j < sz && p[j] == 0) j++;
@@ -301,6 +304,25 @@ static void build_free_list(kern_t *K, const char *segname) {
             i = j;
         } else i++;
     }
+}
+
+/* Offer the zero tail of __PRELINK_TEXT (read-only, where the sandbox blobs
+ * already live) as a last resort. The 16.2 blobs no longer all fit in the
+ * __PLK_TEXT_EXEC hole kextport leaves.
+ *
+ * Only the tail is safe: an interior zero run can be the end of the prelink
+ * header chain, which XNU walks at boot and requires to stay zero. The start
+ * is rounded up to a 16K page because the last kext payload before the tail
+ * can itself end in zero bytes. */
+static void add_prelink_text_tail(kern_t *K) {
+    seg_t *S = seg_by_name(K, "__PRELINK_TEXT");
+    if (!S || !S->fs || K->nruns >= MAX_RUNS) return;
+    uint8_t *p = K->data + S->fo;
+    size_t i = S->fs;
+    while (i > 0 && p[i - 1] == 0) i--;
+    uint64_t lo = (S->vm + i + 0x3fff) & ~0x3fffULL, hi = S->vm + S->fs;
+    if (lo >= hi) return;
+    K->runs[K->nruns].vm = lo; K->runs[K->nruns].len = hi - lo; K->nruns++;
 }
 
 /* Allocate `need` bytes (16-aligned) from the free list, leaving a 16-byte
@@ -697,11 +719,14 @@ static int patch_builtin_fallback(kern_t *tv) {
  *
  * At exec, the sandbox evaluator decides whether a binary runs under protobox
  * by looking its code-signing identity up in the protobox index tree, whose
- * root is a global pointer at [sandbox_global + 0x3f8]:
+ * root is a global pointer at [sandbox_global + ROOT] (ROOT is 0x3f8 on 16.1
+ * and 0x538 on 16.2, so it is not hardcoded):
  *
  *     adrp x8, =sandbox_global
- *     ldr  x26, [x8, #0x3f8]       ; x26 = protobox index-tree root
+ *     ldr  x26, [x8, #ROOT]        ; x26 = protobox index-tree root
  *     cbz  x26, <skip>             ; null tree -> no protobox
+ *     ...
+ *     ldrh w23, [x26, #8]          ; node name length
  *     ...walk tree by name (memcmp)...
  *     b.eq <apply-protobox>        ; NAME MATCH -> apply protobox (deny layer)
  *     ...no match -> fall through = no protobox
@@ -718,10 +743,11 @@ static int patch_builtin_fallback(kern_t *tv) {
  * Located structurally, no fixed offsets: the sandbox-global page is taken
  * from the protobox collection global G (recovered from the
  * "sandbox.protobox.index" sysctl string; G and the tree root share the page
- * 0x...000). The query is the unique `ldr xM, [xN, #0x3f8]` (xN = adrp to
- * that page) whose very next instruction is `cbz xM, T`. The boot-time tree
- * INSERT also loads [+0x3f8], but an adrp -- not a cbz -- follows its load,
- * so it is never matched. */
+ * 0x...000). The query is the unique `ldr xM, [xN, #imm]` (xN = adrp to that
+ * page, imm above G) whose very next instruction is `cbz xM, T` and which then
+ * reads a node name length with `ldrh wL, [xM, #8]`. The boot-time tree INSERT
+ * also loads the root, but an adrp -- not a cbz -- follows its load, so it is
+ * never matched. Anything other than exactly one match is refused. */
 
 static int patch_protobox(kern_t *tv) {
     fprintf(stderr, "[protobox disable]\n");
@@ -750,16 +776,19 @@ static int patch_protobox(kern_t *tv) {
             (unsigned long long)page, (unsigned long long)G);
 
     /* 2. Find the execve-time index-tree query: adrp xN,=page (within 4 insns
-     *    before) ; ldr xM,[xN,#0x3f8] ; cbz xM,T  (cbz immediately after ldr). */
+     *    before) ; ldr xM,[xN,#imm] ; cbz xM,T ; ... ; ldrh wL,[xM,#8]. */
     seg_t *S = seg_by_name(tv, "__PLK_TEXT_EXEC");
     if (!S || !S->fs) { fprintf(stderr, "  no __PLK_TEXT_EXEC\n"); return -1; }
     uint32_t *w = (uint32_t *)(tv->data + S->fo);
     size_t nw = S->fs / 4;
     uint64_t cbz_pc = 0, target = 0;
-    for (size_t i = 1; i + 1 < nw; i++) {
-        /* ldr xM,[xN,#0x3f8] */
+    uint32_t root_off = 0;
+    int nmatch = 0;
+    for (size_t i = 1; i + 8 < nw; i++) {
+        /* ldr xM,[xN,#imm] */
         if ((w[i] & 0xffc00000) != 0xf9400000) continue;
-        if (((w[i] >> 10) & 0xfff) != 0x3f8 / 8) continue;
+        uint32_t off = ((w[i] >> 10) & 0xfff) * 8;
+        if (off <= (G & 0xfff) || off >= 0x1000) continue;
         unsigned xN = (w[i] >> 5) & 0x1f, xM = w[i] & 0x1f;
         /* next insn must be cbz xM,T (64-bit, 0xb4......) */
         uint32_t cz = w[i+1];
@@ -773,13 +802,23 @@ static int patch_protobox(kern_t *tv) {
             }
         }
         if (!ok) continue;
+        /* the non-null path reads the node's name length: ldrh wL,[xM,#8] */
+        ok = 0;
+        for (size_t k = i + 2; k < i + 8; k++)
+            if ((w[k] & 0xffffffe0) == (0x79401000 | (xM << 5))) { ok = 1; break; }
+        if (!ok) continue;
+        nmatch++;
+        root_off = off;
         cbz_pc = S->vm + 4 * (i + 1);
         int32_t imm = (int32_t)((cz >> 5) & 0x7ffff);
         if (imm & 0x40000) imm |= ~0x7ffff;
         target = cbz_pc + (int64_t)imm * 4;
-        break;
     }
-    if (!cbz_pc) { fprintf(stderr, "  protobox index-tree query not found\n"); return -1; }
+    if (nmatch != 1) {
+        fprintf(stderr, "  protobox index-tree query: expected 1 match, found %d\n", nmatch);
+        return -1;
+    }
+    fprintf(stderr, "  index-tree root = global page + %#x\n", root_off);
 
     /* 3. Force the lookup to miss: cbz xM,<skip>  ->  b <skip>. */
     uint32_t old = rd32(tv, cbz_pc);
@@ -828,10 +867,10 @@ int main(int argc, char **argv) {
     if (parse_macho(&tv) < 0 || parse_macho(&ios) < 0) return 1;
     if (find_prelink_text(&tv) < 0 || find_prelink_text(&ios) < 0) return 1;
 
-    /* zero-fill pools for relocations */
+    /* Zero-fill pools for relocations, in order of preference. __PRELINK_DATA
+     * is not used: its zero runs include live kext BSS. */
     build_free_list(&tv, "__PLK_TEXT_EXEC");
-    build_free_list(&tv, "__PRELINK_TEXT");
-    build_free_list(&tv, "__PRELINK_DATA");
+    add_prelink_text_tail(&tv);
 
     blob_t tvb[256], iob[256];
     int ntv = scan_blobs(&tv, tvb, 256);
