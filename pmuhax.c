@@ -133,9 +133,16 @@ static const uint8_t D2207_LDO_EXTRA[36] = {
  *   -0x1c  b.hi fail
  *   -0x14  adrp x26, table@PAGE   -> new table
  *   -0x10  add  x26, x26, table@PAGEOFF
+ *
+ * tvOS 17 keeps the rail index in x26 and rebuilds the table address at each
+ * of its six uses, so there the offsets below do not apply.  When the 16.x
+ * mask sequence is absent, the same sequence is searched with any index
+ * register, and the bound check, table references and boost site are located
+ * from the surrounding code instead.
  */
 #define OFF_LDO_CMP   0x20u
 #define OFF_LDO_ADRP  0x14u
+#define MAX_LDO_REFS  16
 #define INSN_CMP_OLD  0x71004f1fu
 #define INSN_CMP_NEW  0x71005b1fu
 
@@ -145,8 +152,9 @@ static const uint8_t D2207_LDO_EXTRA[36] = {
 
 /* ── Instruction signatures ─────────────────────────────────────────────── */
 
-/* _setLDO mask sequence (6 words). */
-static const uint32_t SIG_MASKS[6] = {
+/* _setLDO mask sequence (6 words).  Words 2 and 5 hold the index register
+ * (x25 here) and are updated once it is known. */
+static uint32_t SIG_MASKS[6] = {
     0x529d0008u, 0x72a001e8u, 0x9ad92508u,
     0x37000088u, 0x5282ffe8u, 0x9ad92508u
 };
@@ -228,7 +236,7 @@ static const uint32_t SIG_BOOST_CTX[7] = {
  * 8 words total; slot [7] is computed and written separately.
  */
 #define CAVE_BODY_WORDS 7
-static const uint32_t BOOST_CAVE_BODY[CAVE_BODY_WORDS] = {
+static uint32_t BOOST_CAVE_BODY[CAVE_BODY_WORDS] = {
     0xd1003b29u,  /* sub  x9, x25, #0xe                                  */
     0xf100093fu,  /* cmp  x9, #2                                          */
     0x54000088u,  /* b.hi store          (not ldo15..17)                  */
@@ -272,23 +280,44 @@ static uint32_t arm64_b(uint64_t from, uint64_t to)
     return 0x14000000u | ((uint32_t)((d >> 2) & 0x03ffffffu));
 }
 
-/* Encode/decode "adrp x26, page ; add x26, x26, #off". */
-static void arm64_adrp_add_x26(uint64_t pc, uint64_t to, uint32_t out[2])
+/* Encode/decode "adrp xN, page ; add xN, xN, #off". */
+static void arm64_adrp_add(uint64_t pc, uint64_t to, uint32_t rd, uint32_t out[2])
 {
     int64_t pages = (int64_t)(to >> 12) - (int64_t)(pc >> 12);
     if (pages < -(1LL<<20) || pages >= (1LL<<20)) die("ADRP out of range");
     uint32_t imm = (uint32_t)(pages & 0x1fffff);
-    out[0] = 0x90000000u | ((imm & 3u) << 29) | ((imm >> 2) << 5) | 26u;
-    out[1] = 0x91000000u | ((uint32_t)(to & 0xfffu) << 10) | (26u << 5) | 26u;
+    out[0] = 0x90000000u | ((imm & 3u) << 29) | ((imm >> 2) << 5) | rd;
+    out[1] = 0x91000000u | ((uint32_t)(to & 0xfffu) << 10) | (rd << 5) | rd;
 }
 
-static uint64_t arm64_adrp_add_x26_target(uint64_t pc, uint32_t adrp, uint32_t add)
+static uint64_t arm64_adrp_add_target(uint64_t pc, uint32_t adrp, uint32_t add)
 {
-    if ((adrp & 0x9f00001fu) != 0x9000001au || (add & 0xffc003ffu) != 0x9100035au)
+    uint32_t rd = adrp & 31u;
+    if ((adrp & 0x9f000000u) != 0x90000000u ||
+        (add & 0xffc003ffu) != (0x91000000u | (rd << 5) | rd))
         return 0;
     int64_t imm = (int64_t)((((adrp >> 5) & 0x7ffffu) << 2) | ((adrp >> 29) & 3u));
     if (imm & (1 << 20)) imm -= (1 << 21);
     return (pc & ~0xfffULL) + (uint64_t)(imm * 4096) + ((add >> 10) & 0xfffu);
+}
+
+/*
+ * Mask sequence with any index register, original or already patched.
+ * Returns the register, or -1 unless there is exactly one.
+ */
+static int find_mask_register(const uint8_t *buf, size_t lo, size_t len)
+{
+    int reg = -1; size_t hits = 0;
+    for (size_t i = lo; i + 24 <= lo + len; i += 4) {
+        uint32_t w[6];
+        for (int j = 0; j < 6; j++) w[j] = rd32(buf+i+4*(size_t)j);
+        int old = w[0]==SIG_MASKS[0] && w[1]==SIG_MASKS[1] && w[4]==SIG_MASKS[4];
+        int new_ = w[0]==NEW_MASK_A_LO && w[1]==NEW_MASK_A_HI && w[4]==NEW_MASK_B;
+        if ((!old && !new_) || w[2]!=w[5] || w[3]!=SIG_MASKS[3] ||
+            ((w[2]^SIG_MASKS[2]) & ~0x001f0000u)) continue;
+        reg = (int)(w[2] >> 16 & 31u); hits++;
+    }
+    return hits == 1 ? reg : -1;
 }
 
 static size_t count_bytes(const uint8_t *hay, size_t hlen,
@@ -321,6 +350,30 @@ static size_t count_words(const uint8_t *buf, size_t len,
 }
 
 /*
+ * Same, but a conditional branch that leaves the block only has to match in
+ * opcode and condition: tvOS 17 moved the error path of _setGPIOFunction, so
+ * its distance changed while the code around it did not.
+ */
+static size_t count_block(const uint8_t *buf, size_t len,
+                          const uint32_t *w, size_t nw, size_t *first)
+{
+    size_t n = 0;
+    for (size_t i = 0; i + 4*nw <= len; i += 4) {
+        size_t j = 0;
+        for (; j < nw; j++) {
+            uint32_t have = rd32(buf+i+4*j), mask = 0xffffffffu;
+            if ((w[j] & 0xff000010u) == 0x54000000u) {
+                int64_t to = (int64_t)j + (((int32_t)(w[j] << 8)) >> 13);
+                if (to < 0 || to >= (int64_t)nw) mask = 0xff00001fu;
+            }
+            if ((have ^ w[j]) & mask) break;
+        }
+        if (j == nw) { if (!n) *first = i; n++; }
+    }
+    return n;
+}
+
+/*
  * Locate an instruction block in [lo, lo+len) either in its original form or
  * with `patches` already applied.  Each form must be unique.  Returns 1 if
  * already patched, 0 if it still needs patching; *at gets the file offset.
@@ -342,6 +395,11 @@ static int find_insn_block(const uint8_t *buf, size_t lo, size_t len,
     size_t a_old = 0, a_new = 0;
     size_t n_old = count_words(buf + lo, len, sig, nw, &a_old);
     size_t n_new = count_words(buf + lo, len, done_sig, nw, &a_new);
+
+    if (!n_old && !n_new) {
+        n_old = count_block(buf + lo, len, sig, nw, &a_old);
+        n_new = count_block(buf + lo, len, done_sig, nw, &a_new);
+    }
 
     if (n_old == 1 && n_new == 0) { *at = lo + a_old; return 0; }
     if (n_old == 0 && n_new == 1) { *at = lo + a_new; return 1; }
@@ -743,6 +801,19 @@ int main(int argc, char **argv)
 
     int tab_done=(n_tab_old==0&&n_tab_new>=1);
 
+    /* Different index register than 16.x: adopt it and search again. */
+    int relayout=0;
+    if (n_msk==0) {
+        int reg=find_mask_register(buf,gx_foff,gx_sz);
+        if (reg>=0 && reg!=25) {
+            relayout=1;
+            SIG_MASKS[2]=SIG_MASKS[5]=(SIG_MASKS[2]&~0x001f0000u)|(uint32_t)reg<<16;
+            BOOST_CAVE_BODY[0]=(BOOST_CAVE_BODY[0]&~0x3e0u)|(uint32_t)reg<<5;
+            n_msk=count_words(buf,(size_t)fsz,SIG_MASKS,6,&msk_at);
+            printf("_setLDO keeps the rail index in x%d\n",reg);
+        }
+    }
+
     printf("signatures: D2186 ldo table x%zu, D2207 table x%zu, "
            "mask anchor x%zu, gpio map x%zu\n",
            n_tab_old,n_tab_new,n_msk,n_gpio);
@@ -772,27 +843,56 @@ int main(int argc, char **argv)
     /* ---- [9] rails 21..23: locate bound check and table reference ---- */
     size_t ldo_cmp=0, ldo_ref=0, ldo_new=0;
     uint64_t ldo_ref_va=0, ldo_new_va=0;
+    uint32_t cmp_old=INSN_CMP_OLD, cmp_new=INSN_CMP_NEW;
+    size_t ldo_refs[MAX_LDO_REFS], n_refs=0;
     int rails_done=no_rails;
     if (!no_rails) {
         if (anchor_at<gx_foff+OFF_LDO_CMP||anchor_at>=gx_foff+gx_sz)
             die("_setLDO is not inside AppleD2186PMU __TEXT_EXEC");
         ldo_cmp=anchor_at-OFF_LDO_CMP;
         ldo_ref=anchor_at-OFF_LDO_ADRP;
+        if (relayout) {
+            /* Bound check: nearest "cmp wN,#limit ; b.hi" before the masks;
+             * first table reference: the ADRP+ADD between the two. */
+            ldo_cmp=ldo_ref=0;
+            for (size_t p=anchor_at-4; p>=gx_foff+4&&p+64>=anchor_at; p-=4) {
+                uint32_t c=rd32(buf+p), lim=c&0xfffffc1fu;
+                if (!ldo_ref&&arm64_adrp_add_target(0,rd32(buf+p),rd32(buf+p+4)))
+                    ldo_ref=p;
+                if ((lim!=(INSN_CMP_OLD&0xfffffc1fu)&&lim!=(INSN_CMP_NEW&0xfffffc1fu))||
+                    (rd32(buf+p+4)&0xff00001fu)!=0x54000008u) continue;
+                ldo_cmp=p;
+                cmp_old=(INSN_CMP_OLD&~0x3e0u)|(c&0x3e0u);
+                cmp_new=(INSN_CMP_NEW&~0x3e0u)|(c&0x3e0u);
+                break;
+            }
+            if (!ldo_cmp||ldo_ref<=ldo_cmp)
+                die("_setLDO bound check or table reference not found; refusing");
+        }
         ldo_ref_va=gx_va+(ldo_ref-gx_foff);
         if ((rd32(buf+ldo_cmp+4)&0xff00001fu)!=0x54000008u)
             die("_setLDO bound check: b.hi not found; refusing");
-        uint64_t tva=arm64_adrp_add_x26_target(ldo_ref_va,rd32(buf+ldo_ref),
+        uint64_t tva=arm64_adrp_add_target(ldo_ref_va,rd32(buf+ldo_ref),
                                                rd32(buf+ldo_ref+4));
         uint64_t tfo=tva?kva_to_foff(tva):UINT64_MAX;
         if (tfo==UINT64_MAX||tfo+LDO_FULL_BYTES>(uint64_t)fsz)
             die("_setLDO table reference not decodable; refusing");
+        /* Every reference in the driver has to follow the table. */
+        for (size_t p=gx_foff; p+8<=gx_foff+gx_sz; p+=4) {
+            if (arm64_adrp_add_target(gx_va+(p-gx_foff),rd32(buf+p),rd32(buf+p+4))!=tva)
+                continue;
+            if (n_refs==MAX_LDO_REFS) die("too many LDO table references; refusing");
+            ldo_refs[n_refs++]=p;
+        }
+        if (!n_refs||(!relayout&&n_refs!=1))
+            die("unexpected number of LDO table references; refusing");
         uint32_t cmp=rd32(buf+ldo_cmp);
-        if (cmp==INSN_CMP_NEW) {
+        if (cmp==cmp_new) {
             if (memcmp(buf+tfo,D2207_LDO_TABLE,LDO_BYTES)||
                 memcmp(buf+tfo+LDO_BYTES,D2207_LDO_EXTRA,sizeof(D2207_LDO_EXTRA)))
                 die("rail limit raised but table is not the full D2207 table");
             rails_done=1;
-        } else if (cmp==INSN_CMP_OLD) {
+        } else if (cmp==cmp_old) {
             if (memcmp(buf+tfo,tab_done?D2207_LDO_TABLE:D2186_LDO_TABLE,LDO_BYTES))
                 die("_setLDO does not reference the expected LDO table; refusing");
             ldo_new=(gx_foff+gx_sz+15)&~(size_t)15;
@@ -847,6 +947,18 @@ int main(int argc, char **argv)
 
     /* Boost patch point: anchor + OFF_BOOST_PATCH */
     size_t bp = anchor_at + OFF_BOOST_PATCH;
+    if (relayout) {
+        /* Same context, compared without the patch point itself so that an
+         * already installed branch is found too. */
+        size_t hits = 0;
+        for (size_t p = anchor_at; p + 28 <= gx_foff + gx_sz && p < anchor_at + 0x400; p += 4) {
+            int same = 1;
+            for (size_t i = 0; i < 7; i++)
+                if (i != 5 && rd32(buf+p+4*i) != SIG_BOOST_CTX[i]) { same = 0; break; }
+            if (same) { bp = p + 20; hits++; }
+        }
+        if (hits != 1) die("boost patch point not unique/found; refusing");
+    }
 
     /*
      * We need the VA of the cave to compute the B instruction at the patch
@@ -1075,18 +1187,23 @@ int main(int argc, char **argv)
     } else if (rails_done) {
         printf("[9] rails 21..23 already installed\n");
     } else {
-        uint32_t ref[2];
-        arm64_adrp_add_x26(ldo_ref_va,ldo_new_va,ref);
         memcpy(buf+ldo_new,D2207_LDO_TABLE,LDO_BYTES);
         memcpy(buf+ldo_new+LDO_BYTES,D2207_LDO_EXTRA,sizeof(D2207_LDO_EXTRA));
-        wr32(buf+ldo_ref,ref[0]);
-        wr32(buf+ldo_ref+4,ref[1]);
-        wr32(buf+ldo_cmp,INSN_CMP_NEW);
+        for (size_t i=0; i<n_refs; i++) {
+            uint32_t ref[2];
+            arm64_adrp_add(gx_va+(ldo_refs[i]-gx_foff),ldo_new_va,
+                           rd32(buf+ldo_refs[i])&31u,ref);
+            wr32(buf+ldo_refs[i],ref[0]);
+            wr32(buf+ldo_refs[i]+4,ref[1]);
+        }
+        wr32(buf+ldo_cmp,cmp_new);
+        if (relayout) printf("[9] moved %zu table references\n",n_refs);
         printf("[9] rails 21..23: table @file+0x%zx VA=0x%llx, limit 0x13 -> 0x16\n",
                ldo_new,(unsigned long long)ldo_new_va);
-        if (arm64_adrp_add_x26_target(ldo_ref_va,rd32(buf+ldo_ref),
-                                      rd32(buf+ldo_ref+4))!=ldo_new_va)
-            die("post-patch: LDO table reference verification failed");
+        for (size_t i=0; i<n_refs; i++)
+            if (arm64_adrp_add_target(gx_va+(ldo_refs[i]-gx_foff),rd32(buf+ldo_refs[i]),
+                                      rd32(buf+ldo_refs[i]+4))!=ldo_new_va)
+                die("post-patch: LDO table reference verification failed");
     }
 
     /* ---- post-patch verification ---- */
