@@ -12,6 +12,7 @@
  *
  *     16.1:  if (getInstance())   alarms = new CLActivityAlarmConcentrator;
  *     16.2:  if (caps & 3)        alarms = new CLActivityAlarmConcentrator;
+ *     17.0:  same as 16.2
  *
  *   The 16.2 constructor then queues a block that dereferences getInstance(),
  *   so an Oscar device faults at address 0x28 on every launch.
@@ -140,15 +141,32 @@ static uint64_t find_string_ref(const char *s) {
 }
 
 /* The motion-capabilities getter, taken from create(): the nearest
- * `bl caps; tbnz w0, #1, ...` before its "supported but not created" log. */
+ * `bl caps; tbnz w0, #1, ...` before its "supported but not created" log.
+ * 17.0 inlines that log twice, so there may be several references; all of
+ * them must lead back to the same test. */
 static uint64_t find_caps(void) {
-    uint64_t ref = find_string_ref("CLMotionCoprocessorInterface supported but not created.");
-    if (ref == code_n) return code_n;
-    for (uint64_t i = ref; i > 0 && ref - i < 64; i--)
-        if ((insn(i) & 0xfff8001f) == 0x37080000 && is_bl(insn(i - 1)))
-            return bl_index(i - 1);
-    fprintf(stderr, "create() does not test capability bit 1 as expected\n");
-    return code_n;
+    const char *s = "CLMotionCoprocessorInterface supported but not created.";
+    uint64_t vm = find_string(s), test = code_n;
+    if (!vm) return code_n;
+    bool any = false;
+    for (uint64_t ref = 0; ref < code_n; ref++) {
+        if (formed_address(ref) != vm) continue;
+        any = true;
+        uint64_t hit = code_n;
+        for (uint64_t i = ref; i > 0 && ref - i < 64; i--)
+            if ((insn(i) & 0xfff8001f) == 0x37080000 && is_bl(insn(i - 1))) { hit = i; break; }
+        if (hit == code_n) {
+            fprintf(stderr, "create() does not test capability bit 1 as expected\n");
+            return code_n;
+        }
+        if (test != code_n && test != hit) {
+            fprintf(stderr, "\"%s\": references from different places\n", s);
+            return code_n;
+        }
+        test = hit;
+    }
+    if (!any) { fprintf(stderr, "\"%s\": no code reference\n", s); return code_n; }
+    return bl_index(test - 1);
 }
 
 /* isSupported(): bl caps; tst x0, #3; cset w0, ne; ... ret */
