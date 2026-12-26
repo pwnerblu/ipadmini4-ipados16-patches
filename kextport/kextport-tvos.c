@@ -1276,12 +1276,30 @@ static uint64_t resolve_private(struct kernel *src,struct kernel *dst,uint64_t v
     for(int j=0;ap && j<ap[0].nseg;j++)if(strcmp(ap[0].segs[j].name,"__TEXT_EXEC") &&
         value>=ap[0].segs[j].vmaddr && value-ap[0].segs[j].vmaddr<ap[0].segs[j].filesize)in_data=true;
     if(!result && in_data) {
+        /* Matching code can still refer to different data once a release edits
+         * one caller. Tolerate that only against overwhelming agreement. */
+        struct { uint64_t target;unsigned votes; } seen[16];unsigned nseen=0,total=0,best=0;
         for(size_t j=0;j+1<ac[0].count;j++) {
             if(!pagepair(ac[0].raw[j],ac[0].raw[j+1]) || pair_target(&ac[0],j)!=value)continue;
             uint64_t pc=match_code(ac[0].base+j*4); if(!pc)continue;
             size_t dj=(pc-ac[1].base)/4;
             if(dj+1>=ac[1].count || !pagepair(ac[1].raw[dj],ac[1].raw[dj+1]))continue;
-            agree(&result,pair_target(&ac[1],dj));
+            uint64_t target=pair_target(&ac[1],dj);unsigned c=0;
+            while(c<nseen && seen[c].target!=target)c++;
+            if(c==nseen) {
+                if(nseen==16){agree(&seen[0].target,target);continue;}
+                seen[nseen].target=target;seen[nseen++].votes=0;
+            }
+            total++;
+            if(++seen[c].votes>seen[best].votes)best=c;
+        }
+        if(nseen) {
+            result=seen[best].target;
+            unsigned against=total-seen[best].votes;
+            if(against && (seen[best].votes<16 || seen[best].votes<against*16))
+                for(unsigned c=0;c<nseen;c++)agree(&result,seen[c].target);
+            if(against)printf("  Private data %llx: %u references agree on %llx, %u differ\n",
+                (unsigned long long)value,seen[best].votes,(unsigned long long)result,against);
         }
         /* Metaclass reference records: [private metaclass, exported base class]. */
         int64_t fo=vm_to_fileoff(src,value);
@@ -1793,6 +1811,7 @@ static int reclaim_to_temp(const char *source, char *out_path, size_t cap) {
     return 0;
 }
 
+#include "kextport_oscarbase.h"
 #include "kextport_camera.h"
 
 /* ---- main ---- */
@@ -1889,12 +1908,27 @@ static const struct { const char *bid, *sn; } usb_list[] = {
     { "com.apple.driver.AppleUSBDeviceAudioController", "AppleUSBDeviceAudioController" },
 };
 
+/* The USB pass gives the largest __PRELINK_DATA gap to read-only payloads and
+ * places each __DATA in the others. Returns how much of the largest gap must
+ * stay writable: zero while the others suffice, as they do through 16.6. */
+static uint64_t usb_writable_reserve(const uint64_t *sizes,int count,const struct gap *gaps,int ngaps) {
+    static struct gap rest[MAX_GAPS];int n=0,largest=-1;uint64_t total=0;
+    for(int j=0;j<ngaps;j++)if(largest<0 || gaps[j].size>gaps[largest].size)largest=j;
+    for(int j=0;j<ngaps;j++)if(j!=largest)rest[n++]=gaps[j];
+    bool fits=true;
+    for(int i=0;i<count;i++) {
+        total+=(sizes[i]+63)&~63ULL;
+        if(fits && !find_best_gap(rest,n,sizes[i],NULL,0))fits=false;
+    }
+    return fits?0:(total+1023)&~1023ULL;
+}
+
 /* Bytes to add to __PRELINK_DATA for the USB batch. Its largest gap backs the
  * grafted read-only payloads, and the other fragments shrink as the receiver
  * kernel grows, so size it from the actual shortfall. The need counts donor
  * headers that are later stripped, which leaves slack for fragmentation. */
 static uint64_t usb_data_growth(struct kernel *src,struct kernel *dst,uint64_t minimum) {
-    uint64_t need=0,pool=0,largest=0,off,max;
+    uint64_t need=0,pool=0,largest=0,off,max,data[sizeof(usb_list)/sizeof(usb_list[0])]={0};
     char *plist=find_prelink_info(src,&off,&max);
     if(!plist)return minimum;
     for(unsigned i=0;i<sizeof(usb_list)/sizeof(usb_list[0]);i++) {
@@ -1903,7 +1937,8 @@ static uint64_t usb_data_growth(struct kernel *src,struct kernel *dst,uint64_t m
             return minimum; /* reported by the normal donor lookup */
         parse_kext_segs(src,ki.load_addr,&ki);
         for(int s=0;s<ki.nseg;s++)
-            if(!strcmp(ki.segs[s].name,"__TEXT") || !strcmp(ki.segs[s].name,"__DATA_CONST"))need+=ki.segs[s].filesize;
+            if(!strcmp(ki.segs[s].name,"__DATA"))data[i]=ki.segs[s].vmsize;
+            else if(!strcmp(ki.segs[s].name,"__TEXT") || !strcmp(ki.segs[s].name,"__DATA_CONST"))need+=ki.segs[s].filesize;
     }
     static struct gap gaps[MAX_GAPS];
     const char *shared[]={"__DATA_CONST","__PLK_DATA_CONST"};
@@ -1914,11 +1949,54 @@ static uint64_t usb_data_growth(struct kernel *src,struct kernel *dst,uint64_t m
     int n=find_gaps(dst,"__PRELINK_DATA",0x40,gaps,MAX_GAPS);
     for(int j=0;j<n;j++)if(gaps[j].size>largest)largest=gaps[j].size;
     pool+=largest;
+    need+=usb_writable_reserve(data,(int)(sizeof(usb_list)/sizeof(usb_list[0])),gaps,n);
     uint64_t growth=minimum;
     while(pool+growth<need)growth+=0x4000;
     printf("USB read-only need: %llu bytes, receiver offers %llu + %llu grown\n",
            (unsigned long long)need,(unsigned long long)pool,(unsigned long long)growth);
     return growth;
+}
+
+/* Bytes to add to __PRELINK_DATA for the first pass: zero while the read-only
+ * payloads pack into the receiver's own constant-data padding, which is true
+ * through 16.6. Rehearse the real packing, since fragmentation rather than the
+ * byte total decides it. None of these gaps move when the kernel is expanded.
+ * *writable receives the part of the grown gap to leave for __DATA. */
+static uint64_t oscar_data_growth(struct kernel *src,struct kernel *dst,bool private_base,uint64_t *writable) {
+    const char *bids[3];int nk=0;
+    static struct kext_info ki[3];static struct placement pl[3];
+    static struct gap gaps[MAX_GAPS],base[MAX_GAPS*2+1],pool[MAX_GAPS*2+1];
+    int nbase=0;
+    bids[nk++]="com.apple.driver.AppleHDQGasGaugeControl";
+    if(private_base)bids[nk++]=OSCAR_BASE_ID;
+    bids[nk++]="com.apple.driver.AppleOscar";
+    *writable=0;
+    for(int i=0;i<nk;i++) {
+        if(!load_kext_image(src,bids[i],&ki[i]))return 0; /* reported by the normal donor lookup */
+        for(int s=0;s<ki[i].nseg;s++)if(!strcmp(ki[i].segs[s].name,"__DATA"))*writable+=(ki[i].segs[s].vmsize+63)&~63ULL;
+    }
+    *writable=(*writable+1023)&~1023ULL;
+    int n=find_gaps(dst,"__DATA_CONST",0x100,gaps,MAX_GAPS);
+    for(int j=0;j<n;j++)base[nbase++]=gaps[j];
+    n=find_gaps(dst,"__PLK_DATA_CONST",0x40,gaps,MAX_GAPS);
+    for(int j=0;j<n;j++)base[nbase++]=gaps[j];
+    struct gap tail={0};
+    n=find_gaps(dst,"__PRELINK_DATA",0x40,gaps,MAX_GAPS);
+    for(int j=0;j<n;j++)if(gaps[j].size>tail.size)tail=gaps[j];
+    for(uint64_t growth=0;growth<=0x10000;growth+=0x4000) {
+        int npool=nbase;
+        memcpy(pool,base,sizeof(pool));memset(pl,0,sizeof(pl));
+        if(growth) {
+            struct gap g=tail;g.size+=growth-*writable;
+            g.vmaddr+=*writable;g.fileoff+=*writable;pool[npool++]=g;
+        }
+        for(int i=0;i<nk;i++)plan_readonly(src,&ki[i],&pl[i],pool,npool,false);
+        for(int i=0;i<nk;i++)reserve_ro_text(&pl[i],pool,npool);
+        bool ok=true;
+        for(int i=0;i<nk && ok;i++)ok=fill_readonly_retry(src,bids[i],&pl[i],pool,npool,true);
+        if(ok)return growth;
+    }
+    return 0; /* let the real pass report the shortage */
 }
 
 int main(int argc, char **argv) {
@@ -1965,7 +2043,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if(reference_path && !camera){fprintf(stderr,"--reference is only supported with --camera\n");return 1;}
-    if(camera && !reference_path){fprintf(stderr,"--camera requires --reference <iPad5 Darwin 22 kernel>\n");return 1;}
+    if(camera && !reference_path){fprintf(stderr,"--camera requires --reference <iPadOS donor kernel>\n");return 1;}
     if(camera && (audio || oscar || usb || sandbox || reclaim_only)) {
         fprintf(stderr,"--camera is a separate mini4 camera-only pass after audio\n");return 1;
     }
@@ -2072,9 +2150,15 @@ int main(int argc, char **argv) {
      * pool when its executable is scattered across the receiver. Reserve a
      * contiguous 128 KiB RX extent for the 0x1ad8c-byte mini4 image. The USB
      * pass retains its own storage budget when composing both donors. */
+    uint64_t oscar_growth=0,oscar_writable=0;
+    bool private_base=oscar && !audit && oscar_needs_private_base(&src,&dst);
+    if(private_base){rename_oscar_base(&src);kext_count++;}
     if (oscar && !audit) {
+        oscar_growth=oscar_data_growth(&src,&dst,private_base,&oscar_writable);
         printf("kc_expand: reserving 128 KiB contiguous RX space for mini4 Oscar\n");
-        kc_expand(&dst,0x20000,0,0,0);
+        if(oscar_growth)printf("kc_expand: receiver constant data is too full for Oscar; adding %llu KiB\n",
+                               (unsigned long long)(oscar_growth>>10));
+        kc_expand(&dst,0x20000,0,oscar_growth,0);
     }
 
     /* Grow receiver kext-storage segments so USBAudio's 370 KB __TEXT_EXEC
@@ -2172,6 +2256,8 @@ int main(int argc, char **argv) {
             if (strstr(existing,"com.apple.driver.AppleOscar</string>")) {
                 fprintf(stderr,"Destination already contains AppleOscar\n"); return 1;
             }
+            if (private_base)
+                kexts[ki_i++] = (struct kext_entry){ OSCAR_BASE_ID, "IOSlaveProcessor", {0} };
             kexts[ki_i++] = (struct kext_entry){
                 "com.apple.driver.AppleOscar", "AppleOscar", {0} };
         }
@@ -2368,8 +2454,8 @@ int main(int argc, char **argv) {
      * build_fragmented_header encodes group fileoff as (vmaddr - text_vm[N]),
      * so a group's vmaddr must be >= the largest kext's text_vm to stay
      * non-negative for every kext. */
-    if (d22_flow || audio || camera) {
-        for(int i=0;i<n_pt;i++) {
+    if (d22_flow || audio || camera || oscar_growth) {
+        for(int i=0;i<n_pt && !oscar_growth;i++) {
             struct gap g=pt_gaps[i];
             /* Keep header capacity at the front of a newly expanded gap;
              * its remaining tail is safe for every sibling's RO payload. */
@@ -2387,9 +2473,22 @@ int main(int argc, char **argv) {
         int biggest=-1;uint64_t bsize=0;
         for(int i=0;i<n_pd;i++)if(pd_gaps[i].size>bsize){bsize=pd_gaps[i].size;biggest=i;}
         if(!audio && !camera && biggest>=0 && bsize>=0x1000) {
-            ro_pool[n_ro++]=pd_gaps[biggest];
+            /* Leave this gap's front for writable __DATA when needed. */
+            uint64_t keep=oscar_growth?oscar_writable:0;
+            if(usb) {
+                uint64_t sizes[16]={0};
+                for(int i=0;i<kext_count;i++)for(int j=0;j<kexts[i].ki.nseg;j++)
+                    if(!strcmp(kexts[i].ki.segs[j].name,"__DATA"))sizes[i]=kexts[i].ki.segs[j].vmsize;
+                keep=usb_writable_reserve(sizes,kext_count,pd_gaps,n_pd);
+            }
+            struct gap g=pd_gaps[biggest];
+            g.vmaddr+=keep;g.fileoff+=keep;g.size-=keep;
+            ro_pool[n_ro++]=g;
+            if(keep)pd_gaps[biggest].size=keep;
+            else {
             for(int i=biggest;i<n_pd-1;i++)pd_gaps[i]=pd_gaps[i+1];
             n_pd--;
+            }
         }
     }
     /* Embedded runtime file offsets must remain nonnegative relative to headers. */
@@ -2855,6 +2954,7 @@ int main(int argc, char **argv) {
 
         if(pl->nro)copy_readonly(out,&src,pl);
         fixup_instructions(out, &src, &dst, ki, pl);
+        if(camera && camera_peer_mode)rebind_surface_fields(out,pl);
 
         /* Rewrite inner Mach-O header */
         if(pl->nro) {
@@ -3049,6 +3149,7 @@ int main(int argc, char **argv) {
         char *orig = extract_kext_dict(src_plist,kexts[i].bundle_id);
         if (!orig) { fprintf(stderr,"Cannot extract donor metadata\n"); return 1; }
         char *entry = expand_xml(orig,src_plist,0); free(orig);
+        if (private_base) entry = private_base_metadata(entry,kexts[i].bundle_id);
         entry = set_xml_address(entry,"_PrelinkExecutableLoadAddr",pl->text_vm);
         entry = set_xml_address(entry,"_PrelinkExecutableSourceAddr",pl->text_vm);
         if(pl->text_header_size) {

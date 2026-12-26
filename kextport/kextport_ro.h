@@ -121,12 +121,13 @@ static void keep_vtable_headers(struct kernel *src,struct placement *p) {
  * total suffices. Only then, retry from the same starting state while placing
  * progressively smaller objects individually, and keep the plan with the
  * fewest mappings since each one costs header space. */
-static void fill_readonly_or_exit(struct kernel *src,const char *bundle_id,struct placement *p,struct gap *pool,int npool) {
+static bool fill_readonly_retry(struct kernel *src,const char *bundle_id,struct placement *p,struct gap *pool,int npool,bool quiet) {
     size_t pool_bytes=(size_t)npool*sizeof(*pool);
     struct placement *start=malloc(sizeof(*p)),*best=malloc(sizeof(*p));
     struct gap *start_pool=malloc(pool_bytes+1),*best_pool=malloc(pool_bytes+1);
     if(!start || !best || !start_pool || !best_pool){perror("malloc");exit(1);}
     *start=*p;memcpy(start_pool,pool,pool_bytes);
+    bool placed=true;
     uint64_t need=0,largest=0;
     if(!fill_readonly(p,pool,npool,2048,&need,&largest)) {
         uint64_t limit=2049,best_limit=0;
@@ -145,16 +146,15 @@ static void fill_readonly_or_exit(struct kernel *src,const char *bundle_id,struc
                 *best=*p;memcpy(best_pool,pool,pool_bytes);best_limit=limit;
             }
         }
-        if(!best_limit) {
-            fprintf(stderr,"Exhausted read-only fragments [%s]: page size=%llu largest_pool=%llu\n",
-                bundle_id,(unsigned long long)need,(unsigned long long)largest);
-            exit(1);
-        }
-        *p=*best;memcpy(pool,best_pool,pool_bytes);
-        printf("Repacked %s read-only payload: objects of %llu bytes or more placed individually\n",
+        placed=best_limit!=0;
+        if(placed) {*p=*best;memcpy(pool,best_pool,pool_bytes);}
+        if(!quiet && !placed)fprintf(stderr,"Exhausted read-only fragments [%s]: page size=%llu largest_pool=%llu\n",
+            bundle_id,(unsigned long long)need,(unsigned long long)largest);
+        if(!quiet && placed)printf("Repacked %s read-only payload: objects of %llu bytes or more placed individually\n",
             bundle_id,(unsigned long long)best_limit);
     }
     free(start);free(best);free(start_pool);free(best_pool);
+    return placed;
 }
 static void plan_readonly(struct kernel *src,struct kext_info *ki,struct placement *p,
                           struct gap *pool,int npool,bool fill) {
@@ -235,7 +235,7 @@ static void plan_readonly(struct kernel *src,struct kext_info *ki,struct placeme
     }
     return;
     }
-    fill_readonly_or_exit(src,ki->bundle_id,p,pool,npool);
+    if(!fill_readonly_retry(src,ki->bundle_id,p,pool,npool,false))exit(1);
     printf("Planned %s read-only payload: %u pages, %u mappings\n",ki->bundle_id,p->nro,p->ngroups);
 }
 static void reserve_ro_text(struct placement *p,struct gap *pool,int npool) {

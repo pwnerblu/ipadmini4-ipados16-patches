@@ -1,5 +1,5 @@
 /* Cross-version imports are identified through the same H6 caller in a
- * Darwin 22 reference kernel, then through unchanged provider code (IOSurface,
+ * Darwin 22 reference kernel (or, without one, kextport_campeer.h), then through unchanged provider code (IOSurface,
  * corecrypto) in that reference and the receiver. No instance-field offsets are guessed or
  * masked: the Darwin 22 implementation operates on Darwin 22 objects. */
 static struct kernel camera_reference_kernel;
@@ -33,6 +33,10 @@ static void camera_image(struct kernel *k,const char *bundle,struct kext_info *i
     }
     parse_kext_segs(k,addr,image);
 }
+static uint64_t camera_stub_import(struct kernel *k,uint64_t pc);
+static bool camera_unique_window(struct code_image *c,const uint32_t *signature,size_t words,size_t *at);
+static bool camera_exec_owns(const struct kext_info *image,uint64_t value);
+#include "kextport_campeer.h"
 static void init_camera_reference(const char *path,struct kernel *src,struct kernel *dst) {
     FILE *f=fopen(path,"rb");if(!f){perror(path);exit(1);}
     if(fseek(f,0,SEEK_END)){perror(path);exit(1);}
@@ -43,13 +47,18 @@ static void init_camera_reference(const char *path,struct kernel *src,struct ker
     fclose(f);select_source_slice(r);parse_kernel(r);
     /* Any Darwin 22 release works: every import is still matched by unique
      * code windows against the actual receiver below. */
-    if(!has_build(r,"Darwin Kernel Version 22.")) {
-        fprintf(stderr,"Camera reference must be a Darwin 22 kernel\n");exit(1);
+    static struct kext_info probe;
+    camera_peer_mode=!load_kext_image(r,"com.apple.driver.AppleH6CameraInterface",&probe);
+    if(!camera_peer_mode && !has_build(r,"Darwin Kernel Version 22.")) {
+        fprintf(stderr,"Camera reference with an H6 driver must be a Darwin 22 kernel\n");exit(1);
     }
     const char *h6="com.apple.driver.AppleH6CameraInterface";
-    camera_image(src,h6,&camera_callers.image[0]);camera_image(r,h6,&camera_callers.image[1]);
+    camera_image(src,h6,&camera_callers.image[0]);
     private_code_image(src,&camera_callers.image[0],&camera_callers.code[0]);
-    private_code_image(r,&camera_callers.image[1],&camera_callers.code[1]);
+    if(!camera_peer_mode) {
+        camera_image(r,h6,&camera_callers.image[1]);
+        private_code_image(r,&camera_callers.image[1],&camera_callers.code[1]);
+    }
     for(size_t i=0;i<sizeof(camera_providers)/sizeof(camera_providers[0]);i++) {
         struct camera_provider *p=&camera_providers[i];
         camera_image(src,p->bundle,&p->source);
@@ -57,6 +66,7 @@ static void init_camera_reference(const char *path,struct kernel *src,struct ker
         private_code_image(r,&p->code.image[0],&p->code.code[0]);
         private_code_image(dst,&p->code.image[1],&p->code.code[1]);
     }
+    if(camera_peer_mode)load_peers(src,dst);
     camera_source_kernel=src;camera_reference_ready=true;
 }
 static bool camera_exec_owns(const struct kext_info *image,uint64_t value) {
@@ -125,7 +135,12 @@ static void camera_match_callers(struct camera_provider *p,uint64_t value,size_t
 static uint64_t camera_reference_binding(uint64_t value) {
     struct camera_provider *p=camera_provider_for(value);
     if(!p)return 0;
-    struct camera_evidence e;
+    struct camera_evidence e={0};
+    if(camera_peer_mode) {
+        e.source=value;e.target=peer_binding(p,value,PEER_MIN_SITES,&e.callers);
+        if(e.target && camera_evidence_count<sizeof(camera_evidence)/sizeof(camera_evidence[0]))camera_evidence[camera_evidence_count++]=e;
+        return e.target;
+    }
     /* 16.4's H6 reads the pixel format through an IOSurface accessor instead
      * of the field, which cuts the common code around one caller to 12 words.
      * Try the shorter window only when no 16-word window matched. */
