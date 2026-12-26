@@ -19,7 +19,8 @@
  *       str/stp xP/xS, ...
  *
  *   Sandbox blobs are recognised by their header: byte[0]==0x00 and
- *   byte[4] in {0xb9,0xba} (format version marker). Of those,
+ *   byte[4] = number of sandbox operations (0xb9/0xba on 16.x, 0xbc on
+ *   17.0; both kernels must agree). Of those,
  *   byte[1]==0x00 is a profile and byte[1]==0x80 is a collection.
  *
  *   platform profile  = the profile blob (byte[1]==0x00)
@@ -69,6 +70,7 @@ typedef struct {
     /* zero-fill free list (built once, consumed by alloc) */
     struct { uint64_t vm; size_t len; } runs[MAX_RUNS];
     int nruns;
+    bool best_fit;
 } kern_t;
 
 /* ---------- file I/O ---------- */
@@ -95,7 +97,31 @@ static int write_file(const char *path, const uint8_t *buf, size_t sz) {
 
 /* ---------- Mach-O ---------- */
 
+static uint32_t be32(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* iPadOS 17 kernels can come in a universal wrapper: keep only the arm64
+ * slice, since every offset inside it is relative to its own start. */
+static int thin_arm64(kern_t *K) {
+    if (K->size < 8 || be32(K->data) != 0xcafebabe) return 0;
+    uint32_t n = be32(K->data + 4), found = 0, off = 0, len = 0;
+    if (!n || n > (K->size - 8) / 20) { fprintf(stderr, "%s: bad universal header\n", K->path); return -1; }
+    for (uint32_t i = 0; i < n; i++) {
+        const uint8_t *a = K->data + 8 + (size_t)i * 20;
+        if (be32(a) != 0x0100000c) continue;
+        off = be32(a + 8); len = be32(a + 12); found++;
+    }
+    if (found != 1 || off > K->size || len > K->size - off || len < 32) {
+        fprintf(stderr, "%s: expected exactly one arm64 slice\n", K->path); return -1;
+    }
+    memmove(K->data, K->data + off, len);
+    K->size = len;
+    return 0;
+}
+
 static int parse_macho(kern_t *K) {
+    if (thin_arm64(K)) return -1;
     if (*(uint32_t *)K->data != 0xfeedfacf) { fprintf(stderr, "%s: bad magic\n", K->path); return -1; }
     uint32_t ncmds = *(uint32_t *)(K->data + 16);
     size_t off = 32;
@@ -329,6 +355,20 @@ static void add_prelink_text_tail(kern_t *K) {
  * 0xff guard after. Avoids any run overlapping [prot_lo, prot_hi). */
 static uint64_t zalloc(kern_t *K, size_t need, uint64_t prot_lo, uint64_t prot_hi) {
     size_t want = (need + 16 + 15) & ~15UL;
+    if (K->best_fit) {   /* try the smallest run that fits first */
+        int best = -1;
+        for (int i = 0; i < K->nruns; i++) {
+            uint64_t vm = (K->runs[i].vm + 15) & ~15ULL;
+            if (K->runs[i].len < vm - K->runs[i].vm + want) continue;
+            if (prot_lo && vm < prot_hi && vm + want > prot_lo) continue;
+            if (best < 0 || K->runs[i].len < K->runs[best].len) best = i;
+        }
+        if (best > 0) {
+            uint64_t vm = K->runs[0].vm; size_t len = K->runs[0].len;
+            K->runs[0] = K->runs[best];
+            K->runs[best].vm = vm; K->runs[best].len = len;
+        }
+    }
     for (int i = 0; i < K->nruns; i++) {
         uint64_t vm = (K->runs[i].vm + 15) & ~15ULL;
         size_t slack = K->runs[i].len - (vm - K->runs[i].vm);
@@ -349,6 +389,23 @@ static uint64_t zalloc(kern_t *K, size_t need, uint64_t prot_lo, uint64_t prot_h
     exit(1);
 }
 
+/* Would first-fit place all of `need[]`, in this order? */
+static bool first_fit_works(const kern_t *K, const size_t *need, int n,
+                            uint64_t prot_lo, uint64_t prot_hi) {
+    size_t used[MAX_RUNS] = {0};
+    for (int k = 0; k < n; k++) {
+        size_t want = (need[k] + 16 + 15) & ~15UL; int i = 0;
+        for (; i < K->nruns; i++) {
+            uint64_t at = K->runs[i].vm + used[i], vm = (at + 15) & ~15ULL;
+            if (K->runs[i].len < used[i] + (vm - at) + want) continue;
+            if (vm < prot_hi && vm + want > prot_lo) continue;
+            used[i] += (vm - at) + want; break;
+        }
+        if (i == K->nruns) return false;
+    }
+    return true;
+}
+
 /* ---------- sandbox blob discovery ---------- */
 
 typedef struct {
@@ -363,7 +420,7 @@ typedef struct {
 /* classify: 0=not sandbox, 1=profile, 2=collection */
 static int classify(const uint8_t *h) {
     if (h[0] != 0x00) return 0;
-    if (h[4] != 0xb9 && h[4] != 0xba) return 0;
+    if (h[4] < 0xb9 || h[4] > 0xcf) return 0;  /* number of sandbox operations */
     if (h[1] == 0x00) return 1;
     if (h[1] == 0x80) return 2;
     return 0;
@@ -645,6 +702,17 @@ static int patch_builtin_collection(kern_t *tv, blob_t *tvc, blob_t *tvp, blob_t
  * All three addresses are located structurally: SITE and the kill setup
  * from the two error-string xrefs, and the no-profile target as the nearest
  * `cbz w0` before SITE whose destination begins with `movz Xn,#0`.
+ *
+ * tvOS 17 inlined the lookup, so a missing profile has its own entry just
+ * before SITE and nothing has to be compared:
+ *     cbz  x0, MISS                     ; lookup returned no profile
+ *     ...
+ *   MISS:
+ *     mov  wE, #0x16                    ; -> b <no-profile>
+ *     mov  xP, #0
+ *     adrp x8, "failed to assign builtin profile"   <-- SITE
+ * and <no-profile> is the `mov xP,#0 ; b <assign>` pair whose target passes xP
+ * as the new sandbox. Every other error still reaches SITE and kills.
  */
 
 /* First VM address where NUL-terminated string `s` occurs (any file segment). */
@@ -684,6 +752,33 @@ static int patch_builtin_fallback(kern_t *tv) {
     }
     if (!is_adrp(rd32(tv, site)) || !is_add_imm(rd32(tv, site + 4)) || !is_b(rd32(tv, site + 8))) {
         fprintf(stderr, "  unexpected SITE shape @%#llx\n", (unsigned long long)site); return -1;
+    }
+
+    uint64_t miss = site - 8;
+    if ((rd32(tv, miss) & 0xffffffe0) == 0x528002c0 && is_movz_x0imm(rd32(tv, site - 4))) {
+        unsigned rp = regd(rd32(tv, site - 4));
+        uint64_t to = 0; int nto = 0, nmiss = 0;
+        for (int b = 1; b <= 128; b++) {
+            uint64_t pc = miss - 4 * b;
+            uint32_t w = rd32(tv, pc), nx = rd32(tv, pc + 4);
+            if (w == (0xb4000000 | ((uint32_t)b << 5))) nmiss++;      /* cbz x0, MISS */
+            if (!is_movz_x0imm(w) || regd(w) != rp || !is_b(nx)) continue;
+            int64_t d = (int64_t)(int32_t)(nx << 6) >> 6;
+            uint64_t t = pc + 4 + d * 4;
+            /* add x2, sp, #err ; mov x0, proc ; mov x1, xP ; bl assign */
+            if ((rd32(tv, t) & 0xffc003ff) == 0x910003e2 &&
+                (rd32(tv, t + 4) & 0xffe0ffff) == 0xaa0003e0 &&
+                rd32(tv, t + 8) == (0xaa0003e1 | rp << 16) &&
+                (rd32(tv, t + 12) & 0xfc000000) == 0x94000000) { to = pc; nto++; }
+        }
+        if (nmiss != 1 || nto != 1) {
+            fprintf(stderr, "  missing-profile path: %d lookups, %d no-profile exits (expected 1 and 1)\n", nmiss, nto);
+            return -1;
+        }
+        fprintf(stderr, "  miss=%#llx -> no_profile=%#llx\n",
+                (unsigned long long)miss, (unsigned long long)to);
+        wr32(tv, miss, enc_b(miss, to));
+        return 0;
     }
 
     uint64_t kill;   /* adrp of "failed to allocate sandbox" */
@@ -828,6 +923,65 @@ static int patch_protobox(kern_t *tv) {
     return 0;
 }
 
+/* ---------- patch: profiles that defer to protobox ----------
+ *
+ * 17.0 adds builtin profiles ("autobox", used by lockdownmoded, CGPDFService
+ * and AudioConverterService) that leave some operations (mach-lookup,
+ * system-mac-syscall, iokit-open-*, ...) to the protobox layer by returning a
+ * result with bit 42 set. The lookup above always misses, so that layer is
+ * null, and the evaluator then denies the operation:
+ *
+ *     blr  xE                      ; evaluate the process's own profile
+ *     tbnz x0, #42, DEFER
+ *     ...
+ *   DEFER:
+ *     ldr  x1, [xSB, #8]           ; protobox layer
+ *     cbz  x1, NONE
+ *     ...
+ *   NONE:
+ *     mov  wT, #0x80000000         ; policy type: protobox
+ *     mov  xR, #0x500000000        ; deny            -> mov xR, #0 (allow)
+ *     mov  w0, #1
+ *
+ * lockdownmoded then aborts in libSystem's container setup. With "allow" the
+ * platform policy's result stands, and everything the profile decides itself is
+ * still enforced. 16.x evaluates this differently and has no such profiles, so
+ * nothing matches there. */
+
+static int64_t sext(uint32_t v, unsigned bits) {
+    return (int64_t)((uint64_t)v << (64 - bits)) >> (64 - bits);
+}
+
+static int patch_protobox_defer(kern_t *tv, bool required) {
+    seg_t *S = seg_by_name(tv, "__PLK_TEXT_EXEC");
+    if (!S || !S->fs) { fprintf(stderr, "  no __PLK_TEXT_EXEC\n"); return -1; }
+    const uint32_t *w = (const uint32_t *)(tv->data + S->fo);
+    int64_t nw = (int64_t)(S->fs / 4), site = -1;
+    int nmatch = 0;
+    for (int64_t i = 1; i < nw; i++) {
+        /* blr xE ; tbnz x0,#42,DEFER */
+        if ((w[i - 1] & 0xfffffc1f) != 0xd63f0000 || (w[i] & 0xfff8001f) != 0xb7500000) continue;
+        int64_t d = i + sext((w[i] >> 5) & 0x3fff, 14);
+        if (d < 0 || d + 1 >= nw) continue;
+        /* ldr x1,[xSB,#8] ; cbz x1,NONE */
+        if ((w[d] & 0xfffffc1f) != 0xf9400401 || (w[d + 1] & 0xff00001f) != 0xb4000001) continue;
+        int64_t n = d + 1 + sext((w[d + 1] >> 5) & 0x7ffff, 19);
+        if (n < 0 || n + 2 >= nw) continue;
+        if ((w[n] & 0xffffffe0) != 0x52b00000 || (w[n + 1] & 0xffffffe0) != 0xd2c000a0 ||
+            w[n + 2] != 0x52800020) continue;
+        site = n + 1; nmatch++;
+    }
+    if (!nmatch && !required) return 0;
+    if (nmatch != 1) {
+        fprintf(stderr, "  missing-layer denial: expected 1 match, found %d\n", nmatch);
+        return -1;
+    }
+    uint64_t pc = S->vm + 4 * (uint64_t)site;
+    wr32(tv, pc, 0xd2800000 | regd(w[site]));
+    fprintf(stderr, "  missing-layer denial @ %#llx -> allow (autobox)\n", (unsigned long long)pc);
+    return 0;
+}
+
 /* ---------- main ---------- */
 
 int main(int argc, char **argv) {
@@ -886,6 +1040,27 @@ int main(int argc, char **argv) {
         fprintf(stderr, "builtin collection not found\n"); return 1;
     }
 
+    /* Operation numbers index every profile, so a donor with a different
+     * operation count would be evaluated against the wrong rules. */
+    if (tvp.hdr[4] != iop.hdr[4] || tvc.hdr[4] != ioc.hdr[4] || tvp.hdr[4] != tvc.hdr[4]) {
+        fprintf(stderr, "sandbox operation counts differ (tv %#x/%#x, ios %#x/%#x); use a donor of the same release\n",
+                tvp.hdr[4], tvc.hdr[4], iop.hdr[4], ioc.hdr[4]);
+        return 1;
+    }
+
+    /* The donor profile goes into free space first, then the tvOS secondary
+     * collection if the donor collection reaches it. On 17.0 first-fit puts the
+     * profile into the only gap large enough for that collection. */
+    if (do_platform && do_collection && tv_other.blob_vm) {
+        uint64_t lo_ = tvp.blob_vm, hi_ = lo_ + ioc.blob_size;
+        size_t need[2] = { iop.blob_size, tv_other.blob_size };
+        if (tv_other.blob_vm < hi_ && tv_other.blob_vm + tv_other.blob_size > lo_ &&
+            !first_fit_works(&tv, need, 2, lo_, hi_)) {
+            tv.best_fit = true;
+            fprintf(stderr, "free space is tight: using best-fit placement\n");
+        }
+    }
+
     fprintf(stderr, "patches: platform=%s collection=%s fallback=%s protobox=%s\n",
             do_platform ? "yes" : "no", do_collection ? "yes" : "no",
             do_fallback ? "yes" : "no", do_protobox ? "yes" : "no");
@@ -893,7 +1068,14 @@ int main(int argc, char **argv) {
     if (do_platform   && patch_platform_profile(&tv, &tvp, &iop, &ios) < 0) return 1;
     if (do_collection && patch_builtin_collection(&tv, &tvc, &tvp, &tv_other, &ioc, &ios) < 0) return 1;
     if (do_fallback   && patch_builtin_fallback(&tv) < 0) return 1;
-    if (do_protobox   && patch_protobox(&tv) < 0) return 1;
+    if (do_protobox) {
+        /* the collection in use names the profiles that defer to protobox */
+        const uint8_t *c = do_collection ? vm_ptr(&ios, ioc.blob_vm, ioc.blob_size)
+                                         : vm_ptr(&tv, tvc.blob_vm, tvc.blob_size);
+        size_t n = do_collection ? ioc.blob_size : tvc.blob_size;
+        if (patch_protobox(&tv) < 0) return 1;
+        if (patch_protobox_defer(&tv, c && memmem(c, n, "autobox", 8) != NULL) < 0) return 1;
+    }
 
     if (write_file(pos[2], tv.data, tv.size) < 0) return 1;
     fprintf(stderr, "wrote %s (%zu bytes)\n", pos[2], tv.size);
