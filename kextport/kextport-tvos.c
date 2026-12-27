@@ -1813,6 +1813,7 @@ static int reclaim_to_temp(const char *source, char *out_path, size_t cap) {
 
 #include "kextport_oscarbase.h"
 #include "kextport_camera.h"
+#include "kextport_sandboxroom.h"
 
 /* ---- main ---- */
 
@@ -1875,6 +1876,8 @@ static int run_combined(int argc, char **argv) {
     const char *pass3[]={argv[0],tmp2_path,d21_donor,tmp3_path,"--audio",NULL};
     const char *pass4[10]={argv[0],tmp3_path,d21_donor,out_path,"--camera","--reference",d22_donor,NULL,NULL,NULL};
     if(final_map){pass4[7]="--map";pass4[8]=final_map;}
+    uint64_t room=0;
+    unsetenv(SANDBOX_ROOM_ENV);
     for (int pass=0; pass<4; pass++) {
         const char **pv = pass==0 ? pass1 : pass==1 ? pass2 : pass==2 ? pass3 : pass4;
         printf("\n=== Pass %d/%d: %s donor ===\n", pass+1, 4,
@@ -1892,6 +1895,18 @@ static int run_combined(int argc, char **argv) {
             fprintf(stderr,"Pass %d failed (status %d)\n", pass+1, status);
             unlink(tmp_path); unlink(tmp2_path); unlink(tmp3_path); return 1;
         }
+        uint64_t more = pass==3 ? sandbox_room_check(out_path,d22_donor) : 0;
+        if (more && !room) {
+            /* Repeat the audio pass, the last one that can expand the kernel. */
+            char value[32]; room=more;
+            snprintf(value,sizeof(value),"0x%llx",(unsigned long long)room);
+            printf("\nSandbox profiles will not fit: repeating passes 3 and 4 with %llu KiB more __PRELINK_TEXT\n",
+                   (unsigned long long)(room>>10));
+            if (setenv(SANDBOX_ROOM_ENV,value,1)) { perror("setenv"); return 1; }
+            unlink(tmp3_path); unlink(out_path);
+            if (final_map) unlink(final_map);
+            pass=1;
+        } else if (more) fprintf(stderr,"warning: still %llu KiB short of space for the sandbox profiles\n",(unsigned long long)(more>>10));
     }
     unlink(tmp_path);
     unlink(tmp2_path);
@@ -2184,7 +2199,8 @@ int main(int argc, char **argv) {
 
     if (audio && !audit) {
         printf("kc_expand: reserving mini4 embedded-audio storage before placement\n");
-        kc_expand(&dst,0x80000,0x40000,0x10000,0x10000);
+        const char *room=getenv(SANDBOX_ROOM_ENV); /* set by run_combined */
+        kc_expand(&dst,0x80000,0x40000+(room?strtoull(room,NULL,0):0),0x10000,0x10000);
     }
 
     /* Camera reuses the preceding audio pass's remaining capacity. Do not
