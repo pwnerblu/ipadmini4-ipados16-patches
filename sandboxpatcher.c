@@ -36,8 +36,10 @@
  *   - The donor builtin collection is large and must be contiguous &
  *     resident, so we reclaim the contiguous __PRELINK_TEXT span that the
  *     tvOS platform profile + builtin collection occupy, relocating out
- *     the one live sub-table (and the neighbouring secondary collection)
+ *     the live data between them (and the neighbouring secondary collection)
  *     that sit inside the span, fixing their references.
+ *   - kextport grows the kernel when the free runs cannot hold these blocks
+ *     (kextport/kextport_sandboxroom.h); keep the two in step.
  */
 
 #include <stdint.h>
@@ -616,37 +618,29 @@ static int patch_builtin_collection(kern_t *tv, blob_t *tvc, blob_t *tvp, blob_t
     int nref = find_refs(tv, span_lo, span_hi, refs, 512);
     /* targets we already handle via getter retargets */
     uint64_t handled[4] = { tvp->blob_vm, tvc->blob_vm, tv_other->blob_vm, 0 };
-    /* collect stray targets (sorted-ish by insertion) */
-    uint64_t stray_lo = ~0ULL, stray_hi = 0;
-    int nstray = 0;
-    for (int i = 0; i < nref; i++) {
-        bool skip = false;
-        for (int h = 0; h < 4; h++) if (handled[h] && refs[i].target == handled[h]) skip = true;
-        /* the getter ADDs resolve to blob starts; skip those exactly */
-        if (skip) continue;
-        if (refs[i].target < stray_lo) stray_lo = refs[i].target;
-        if (refs[i].target > stray_hi) stray_hi = refs[i].target;
-        nstray++;
-    }
-    if (nstray) {
-        /* Relocate the whole contiguous live sub-table. Bound it by the
-         * profile-body end and the builtin-collection start (the gap it
-         * lives in), to be safe. */
-        uint64_t blk_lo = tvp->blob_vm + tvp->blob_size;   /* after profile body */
-        uint64_t blk_hi = tvc->blob_vm;                     /* before builtin collection */
-        if (stray_lo < blk_lo) blk_lo = stray_lo;
-        if (stray_hi + 8 > blk_hi) blk_hi = stray_hi + 8;
+    /* Live data sits in the gaps around the builtin collection: tables and
+     * strings between the profile and the collection, and on 17.1 also a
+     * string between the two collections. Relocate each gap that is used. */
+    struct { uint64_t lo, hi; } gap[2] = {
+        { tvp->blob_vm + tvp->blob_size, tvc->blob_vm },
+        { tvc->blob_vm + tvc->blob_size,
+          tv_other->blob_vm > tvc->blob_vm ? tv_other->blob_vm : span_hi },
+    };
+    for (int g = 0; g < 2; g++) {
+        uint64_t blk_lo = gap[g].lo, blk_hi = gap[g].hi;
+        int nstray = 0;
+        for (int i = 0; i < nref; i++) {
+            /* a gap never contains a blob start, so the getters are not hit */
+            if (refs[i].target >= blk_lo && refs[i].target < blk_hi) nstray++;
+        }
+        if (!nstray) continue;
         size_t blk_sz = blk_hi - blk_lo;
         fprintf(stderr, "  %d stray ref(s) -> live sub-block %#llx..%#llx (%zu bytes)\n",
                 nstray, (unsigned long long)blk_lo, (unsigned long long)blk_hi, blk_sz);
         uint64_t nw = zalloc(tv, blk_sz, span_lo, span_hi);
         int64_t delta = (int64_t)nw - (int64_t)blk_lo;
         memcpy(vm_ptr(tv, nw, blk_sz), vm_ptr(tv, blk_lo, blk_sz), blk_sz);
-        /* fix every ref whose target falls in the block */
         for (int i = 0; i < nref; i++) {
-            bool skip = false;
-            for (int h = 0; h < 4; h++) if (handled[h] && refs[i].target == handled[h]) skip = true;
-            if (skip) continue;
             if (refs[i].target < blk_lo || refs[i].target >= blk_hi) continue;
             retarget_pair(tv, refs[i].pc, refs[i].target + delta);
         }
