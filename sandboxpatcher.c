@@ -707,6 +707,10 @@ static int patch_builtin_collection(kern_t *tv, blob_t *tvc, blob_t *tvp, blob_t
  *     adrp x8, "failed to assign builtin profile"   <-- SITE
  * and <no-profile> is the `mov xP,#0 ; b <assign>` pair whose target passes xP
  * as the new sandbox. Every other error still reaches SITE and kills.
+ * 17.4 has the null assignment written out instead:
+ *     add  x2, sp, #err ; mov x0, proc ; mov x1, #0 ; bl assign
+ *     mov  xE, x0 ; b <done>
+ * Another null assignment goes on to test w0; it is for a mach filter.
  */
 
 /* First VM address where NUL-terminated string `s` occurs (any file segment). */
@@ -764,6 +768,17 @@ static int patch_builtin_fallback(kern_t *tv) {
                 (rd32(tv, t + 4) & 0xffe0ffff) == 0xaa0003e0 &&
                 rd32(tv, t + 8) == (0xaa0003e1 | rp << 16) &&
                 (rd32(tv, t + 12) & 0xfc000000) == 0x94000000) { to = pc; nto++; }
+        }
+        if (!nto) {
+            unsigned re = regd(rd32(tv, miss));
+            for (int b = 1; b <= 160; b++) {
+                uint64_t pc = miss - 4 * b;
+                if ((rd32(tv, pc) & 0xffc003ff) == 0x910003e2 &&
+                    (rd32(tv, pc + 4) & 0xffe0ffff) == 0xaa0003e0 &&
+                    is_movz_x0imm(rd32(tv, pc + 8)) && regd(rd32(tv, pc + 8)) == 1 &&
+                    (rd32(tv, pc + 12) & 0xfc000000) == 0x94000000 &&
+                    rd32(tv, pc + 16) == (0xaa0003e0 | re) && is_b(rd32(tv, pc + 20))) { to = pc; nto++; }
+            }
         }
         if (nmiss != 1 || nto != 1) {
             fprintf(stderr, "  missing-profile path: %d lookups, %d no-profile exits (expected 1 and 1)\n", nmiss, nto);
