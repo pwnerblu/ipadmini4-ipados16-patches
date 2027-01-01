@@ -1,4 +1,4 @@
-/* Part 4 of the iPadOS 15.x SEP protocol, iPadOS 17 (Darwin 23) only: passcode
+/* Part 4 of the iPadOS 15.x SEP protocol, iPadOS 17 and later: passcode
  * generation.
  *
  * iPadOS 17 stores the type of a passcode (4 digits, 6 digits, numeric,
@@ -413,6 +413,53 @@ static uint32_t ap_adrp(unsigned reg,uint64_t from,uint64_t to) {
     if(d<-(1<<20) || d>=1<<20)ap_fail("address is out of range");
     return 0x90000000|((uint32_t)d&3)<<29|((uint32_t)(d>>2)&0x7ffff)<<5|reg;
 }
+static bool ap_zero(const uint8_t *p,size_t n) {
+    while(n && !*p){p++;n--;}
+    return !n;
+}
+/* Alignment padding between the data of two kexts, the nearest to this driver.
+ * Kext data starts at multiples of 64, so less than that can lie in between and
+ * nothing was ever placed there: the graft only uses holes of 64 bytes and more.
+ * Larger holes are not taken, because grafted constants in them have no segment
+ * that would show which of their zeros are in use. */
+static uint64_t ap_padding(struct kernel *k,uint64_t near) {
+    static struct { uint64_t lo,hi; } used[1024];unsigned n=0;
+    int di=seg_by_name(k,"__PRELINK_DATA"),ti=seg_by_name(k,"__PRELINK_TEXT");
+    if(di<0 || ti<0)ap_fail("kernel has no kext data");
+    const struct seg_info *d=&k->segs[di],*t=&k->segs[ti];
+    for(uint64_t pos=0;pos+sizeof(struct mach_header_64)<=t->filesize;pos+=4) {
+        const uint8_t *p=k->data+t->fileoff+pos;struct mach_header_64 mh;memcpy(&mh,p,sizeof(mh));
+        if(mh.magic!=MH_MAGIC_64 || mh.cputype!=0x0100000c)continue;
+        if(mh.sizeofcmds>t->filesize-pos-sizeof(mh))ap_fail("invalid kext header");
+        const uint8_t *c=p+sizeof(mh),*end=c+mh.sizeofcmds;
+        for(uint32_t i=0;i<mh.ncmds && end-c>=8;i++) {
+            uint32_t size=u32(c+4);struct segment_command_64 sc;
+            if(size<8 || size>(size_t)(end-c))break;
+            if(u32(c)==LC_SEGMENT_64 && size>=sizeof(sc)) {
+                memcpy(&sc,c,sizeof(sc));
+                if(sc.vmsize && sc.vmaddr>=d->vmaddr && sc.vmaddr-d->vmaddr<d->filesize) {
+                    if(n==sizeof(used)/sizeof(*used))ap_fail("too many kexts");
+                    used[n].lo=sc.vmaddr;used[n++].hi=sc.vmaddr+sc.vmsize;
+                }
+            }
+            c+=size;
+        }
+    }
+    uint64_t best=0,distance=UINT64_MAX;
+    for(unsigned i=0;i<n;i++) {
+        uint64_t lo=used[i].hi,at=(lo+7)&~7ull,next=UINT64_MAX;bool inside=false;
+        for(unsigned j=0;j<n;j++) {
+            if(used[j].lo<=lo && used[j].hi>lo)inside=true;
+            if(used[j].lo>=lo && used[j].lo<next)next=used[j].lo;
+        }
+        if(inside || next==UINT64_MAX || (next&63) || next-lo>=64 || next<at+AP_STATE)continue;
+        int64_t fo=vm_to_fileoff(k,lo);
+        if(fo<0 || next-lo>k->len-(uint64_t)fo || !ap_zero(k->data+fo,next-lo))continue;
+        uint64_t away=at>near?at-near:near-at;
+        if(away<distance){distance=away;best=at;}
+    }
+    return best;
+}
 static void aks_passcode_generation(uint8_t *out,size_t len,struct kernel *donor) {
     /* change passcode: cmp w21,#0; cset w8,eq; ldr w9,[sp,#0xa0]; cmp w9,#0; cset w9,ne;
      * ldrsw x10,[sp,#0xc0]; tst w8,w9; csinv x8,x10,xzr,ne; csel w0,wzr,w21,ne; ldr x9,[x20,#0x48] */
@@ -503,11 +550,16 @@ static void aks_passcode_generation(uint8_t *out,size_t len,struct kernel *donor
     if(!data)ap_fail("driver has no data");
     uint64_t state=(data->vmaddr+data->vmsize+7)&~7ull;
     int64_t sfo=vm_to_fileoff(&k,state);
-    if(sfo<0 || len-(uint64_t)sfo<AP_STATE || ((state+AP_STATE-1)^(state-1))&~63ull)ap_fail("no unused data after the driver");
-    for(unsigned i=0;i<AP_STATE;i++)if(out[sfo+i])ap_fail("data after the driver is in use");
+    if(sfo<0 || len-(uint64_t)sfo<AP_STATE || ((state+AP_STATE-1)^(state-1))&~63ull || !ap_zero(out+sfo,AP_STATE)) {
+        /* 18.0 fills that block up; use the padding behind another kext. */
+        state=ap_padding(&k,state);
+        if(!state)ap_fail("no unused data found");
+        printf("  Passcode generation is kept at %llx, in the padding between two kexts\n",(unsigned long long)state);
+    }
     ap_methods(&k);
 
-    for(unsigned i=top-AP_NEW;i<top;i++)(void)ap_sender(&c,i,true);
+    /* 18.0 has one among them that nothing sends either. */
+    for(unsigned i=top-AP_NEW;i<top;i++)(void)ap_senders(&c,i,true);
     uint64_t meta=ap_symbol(&k,"__ZN6OSData9metaClassE");
     for(size_t i=0;i<AP_WORDS;i++) {
         uint32_t w=ap_code[i];uint64_t at=image.base+(room+i)*4;

@@ -87,20 +87,9 @@ static void load_peers(struct kernel *src,struct kernel *dst) {
     }
     printf("Camera reference has no H6 driver; using callers in %u kexts common to donor and receiver\n",npeers);
 }
-/* The same code with field offsets and small constants left out. The caller's
- * own objects can grow without its code changing otherwise (AppleJPEGDriver in
- * 17.4); which function it calls does not depend on those offsets. */
-static uint32_t *loose_code(const struct code_image *c) {
-    uint32_t *out=malloc(c->count*4);if(!out){perror("malloc");exit(1);}
-    for(size_t i=0;i<c->count;i++) {
-        uint32_t w=c->raw[i],n=c->norm[i];
-        if((w&0x3b000000)==0x39000000 || (w&0x7f800000)==0x11000000)n&=~(4095U<<10);
-        else if((w&0x3a000000)==0x28000000)n&=~(127U<<15);
-        else if((w&0x3b200000)==0x38000000)n&=~(511U<<12);
-        out[i]=n;
-    }
-    return out;
-}
+/* The caller's own objects can grow without its code changing otherwise
+ * (AppleJPEGDriver in 17.4); which function it calls does not depend on its
+ * field offsets, so loose_code() leaves them out. */
 static uint64_t peer_sites(struct camera_provider *p,uint64_t value,bool loose,unsigned *sites) {
     static const size_t exact_sizes[]={32,24,16},loose_sizes[]={32,24,12};
     const size_t *sizes=loose?loose_sizes:exact_sizes;
@@ -141,6 +130,18 @@ static uint64_t peer_binding(struct camera_provider *p,uint64_t value,unsigned n
     if(need<PEER_MIN_SITES)return 0;
     /* Weaker evidence: only as a last resort, and never against the exact one. */
     uint64_t loose=peer_sites(p,value,true,sites);
+    if(*sites==1 && (!target || target==loose)) {
+        /* 18.0 leaves a single such call of IOSurface::prepare(). Believe it
+         * only if both functions also print the same message. */
+        static struct code_image a;const char *text;
+        private_code_image(peer_kernel[0],&p->source,&a);
+        text=same_message(peer_kernel[0],&a,value,peer_kernel[1],&p->code.code[1],loose);
+        free(a.raw);free(a.norm);
+        if(text) {
+            printf("  One caller of %llx matches, and both versions print \"%.*s\"\n",(unsigned long long)value,(int)strcspn(text,"\n"),text);
+            return loose;
+        }
+    }
     if(*sites<need || (target && target!=loose))return 0;
     printf("  Callers of %llx only match without their field offsets (%u call sites)\n",(unsigned long long)value,*sites);
     return loose;
@@ -148,6 +149,8 @@ static uint64_t peer_binding(struct camera_provider *p,uint64_t value,unsigned n
 
 /* ---- IOSurface fields read inline by the camera ---- */
 struct surface_field { unsigned offset,size,moved;bool known; };
+/* Accessors identified by their callers, as word indices on each side. */
+static struct { size_t from,to; } surface_getters[128];static unsigned nsurface_getters;
 #define NOT_A_BIT 8u
 static struct surface_field surface_fields[128];static unsigned nsurface_fields;
 
@@ -175,6 +178,9 @@ static void learn_surface_fields(struct camera_provider *p) {
         }
         uint64_t target=peer_binding(p,a.base+i*4,1,&sites); /* its shape is checked too */
         if(!target || !field_accessor(b,(target-b->base)/4,&at,&width))continue;
+        if(nsurface_getters<sizeof(surface_getters)/sizeof(surface_getters[0])) {
+            surface_getters[nsurface_getters].from=i;surface_getters[nsurface_getters++].to=(target-b->base)/4;
+        }
         /* 17.4 made some 32-bit sizes 64-bit; the low half is still at the same
          * place, and a camera surface is far smaller than 4 GB. */
         if(width!=size && !(size==2 && width==3))continue;
@@ -276,6 +282,37 @@ static bool register_dead(struct code_image *c,size_t i,unsigned r) {
     }
     return false;
 }
+/* 18.0 rearranged every remaining caller of some accessors. IOSurface keeps
+ * them in one unbroken list, so count from the nearest identified accessor on
+ * each side: with the same distance between those two in both versions, and
+ * only accessors of matching sizes in between, the one in question is at the
+ * same position. */
+static bool surface_list_field(struct camera_provider *p,unsigned offset,unsigned size,unsigned *moved) {
+    struct code_image *b=&p->code.code[1];static struct code_image a;bool result=false,clash=false;
+    private_code_image(peer_kernel[0],&p->source,&a);
+    for(size_t i=1;i<a.count;i++) {
+        unsigned o,w,at,width;
+        if(!field_accessor(&a,i,&o,&w) || o!=offset || w!=size)continue;
+        int lo=-1,hi=-1;
+        for(unsigned g=0;g<nsurface_getters;g++) {
+            size_t f=surface_getters[g].from;
+            if(f<i && (lo<0 || f>surface_getters[lo].from))lo=(int)g;
+            if(f>i && (hi<0 || f<surface_getters[hi].from))hi=(int)g;
+        }
+        if(lo<0 || hi<0)continue;
+        size_t f=surface_getters[lo].from,t=surface_getters[lo].to,span=surface_getters[hi].from-f;
+        if(surface_getters[hi].to<=t || surface_getters[hi].to-t!=span || span%2)continue;
+        bool same=true;
+        for(size_t n=0;n<=span && same;n+=2)
+            same=field_accessor(&a,f+n,&o,&w) && field_accessor(b,t+n,&at,&width) && (width==w || (w==2 && width==3));
+        if(!same)continue;
+        field_accessor(b,t+(i-f),&at,&width);
+        if(result && *moved!=at)clash=true;
+        result=true;*moved=at;
+    }
+    free(a.raw);free(a.norm);
+    return result && !clash;
+}
 /* New offset of a field. When nobody else calls its accessor, accept the shift
  * shared by the nearest known field on each side, provided the receiver has
  * exactly one accessor for the resulting offset. */
@@ -295,6 +332,7 @@ static unsigned moved_surface_field(struct camera_provider *p,unsigned offset,un
         if(hits==1)return want;
     }
     if(!size && surface_flag_bit(p,offset,&moved,bit))return moved;
+    if(surface_list_field(p,offset,size,&moved))return moved;
     fprintf(stderr,"Cannot locate IOSurface field %x (%u bytes) in the receiver\n",offset,1U<<size);exit(1);
 }
 static bool surface_method(uint64_t value) {

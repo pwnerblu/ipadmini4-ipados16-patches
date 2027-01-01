@@ -1,4 +1,4 @@
-/* Part 3 of the iPadOS 15.x SEP protocol, iPadOS 17 (Darwin 23) only: file
+/* Part 3 of the iPadOS 15.x SEP protocol, iPadOS 17 and later: file
  * protection class 7, "complete when user inactive".
  *
  * APFS sends it to AppleSEPKeyStore as key class 17. The message formats are the

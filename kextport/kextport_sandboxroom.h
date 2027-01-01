@@ -53,7 +53,9 @@ static bool sbr_find(struct kernel *k, struct sbr_set *out) {
             if (!h || h[0] || h[4] < 0xb9 || h[4] > 0xcf) break;
             if (h[1] == 0) out->profile = b;
             else if (h[1] == 0x80) {
-                if (b.size > out->builtin.size) { out->other = out->builtin; out->builtin = b; }
+                /* builtin profiles are looked up by name, the others by path */
+                static const uint8_t key[] = "\x0a\0container";
+                if (memmem(h, b.size, key, sizeof(key))) out->builtin = b;
                 else if (b.size > out->other.size) out->other = b;
             }
             break;

@@ -1320,6 +1320,7 @@ static uint64_t metaclass_by_name(struct kernel *src,struct kernel *dst,struct d
     return target;
 }
 
+#include "kextport_callers.h"
 static bool camera_reference_owns(uint64_t);
 static uint64_t camera_reference_binding(uint64_t);
 static uint64_t biometric_reference_binding(uint64_t);
@@ -1441,6 +1442,9 @@ static uint64_t resolve_private(struct kernel *src,struct kernel *dst,uint64_t v
     }
     /* The function itself changed; follow H6's own call to it instead. */
     if(!result && camera_enabled)result=camera_reference_binding(value);
+    /* Or the calls from its own kext, or the message it still prints. */
+    if(!result && !in_data)result=match_own_callers(dep,value);
+    if(!result && !in_data)result=match_short_by_string(src,dst,dep,value);
     if(result) {
         if(nbindings==4096) { fprintf(stderr,"tvos.c:%d\n",__LINE__); exit(1); }
         bindings[nbindings].src=value;bindings[nbindings++].dst=result;
@@ -1889,6 +1893,7 @@ static int reclaim_to_temp(const char *source, char *out_path, size_t cap) {
 #include "kextport_camera.h"
 #include "kextport_biometric.h"
 #include "kextport_aksproto.h"
+#include "kextport_aksolder.h"
 #include "kextport_catacombproto.h"
 #include "kextport_aksclass.h"
 #include "kextport_akspasscode.h"
@@ -3357,6 +3362,7 @@ int main(int argc, char **argv) {
     }
     if(biometric) { /* after grafting: talk to the 15.x SEP */
         aks_rewrap_v2(out,dst.len,&src);
+        aks_older_messages(out,dst.len,&src);
         catacomb_su(out,dst.len);
         aks_class_cx(out,dst.len);
         aks_passcode_generation(out,dst.len,&src);
