@@ -46,6 +46,8 @@
  *     BL/B through branch islands back to __stubs, turns uniqued-GOT loads
  *     back into loads from __got, and turns direct selector ADRP+ADDs back
  *     into ADRP+LDR from __objc_selrefs.
+ *   - Zeroes the method cache pointers that the cache builder prebuilds for some classes (seen
+ *     from tvOS 17.5 on).
  *   - ObjC: clears OptimizedByDyld, converts relative method lists that use
  *     shared-cache selector offsets back to selref offsets, clears the
  *     fixed-up bits of method lists and protocols.
@@ -1634,9 +1636,43 @@ static void collect_chains(void)
     }
 }
 
+/* Classes and metaclasses of the image, by old address. */
+static uint64_t *own_classes;
+static int nown_classes;
+
+static void build_own_classes(void)
+{
+    for (int i = 0; i < nsects; i++) {
+        if (strcmp(sects[i].sectname, "__objc_classlist"))
+            continue;
+        own_classes = xrealloc(own_classes, sizeof(uint64_t) * (nown_classes + sects[i].size / 8 * 2));
+        for (uint64_t o = 0; o + 8 <= sects[i].size; o += 8) {
+            uint64_t c = vmptr(sects[i].addr + o);
+            if (!c || !in_image(c))
+                continue;
+            own_classes[nown_classes++] = c;
+            uint64_t meta = vmptr(c);
+            if (meta && in_image(meta))
+                own_classes[nown_classes++] = meta;
+        }
+    }
+}
+
+/* objc_class is { isa, superclass, cache (2 words), data }. In the shared cache (seen from tvOS 17.5 on) the
+ * second cache word can point to a prebuilt method cache. It is zero in a dylib: libobjc fills it in. */
+static int is_prebuilt_method_cache(uint64_t loc, uint64_t v)
+{
+    if (in_image_or_end(v))
+        return 0;
+    for (int i = 0; i < nown_classes; i++)
+        if (loc == own_classes[i] + 24)
+            return 1;
+    return 0;
+}
+
 static void fix_data_pointers(void)
 {
-    int nint = 0, nbind = 0, nstr = 0, nnull = 0, nproto = 0;
+    int nint = 0, nbind = 0, nstr = 0, nnull = 0, nproto = 0, ncache = 0;
     for (int i = 0; i < nclocs; i++) {
         uint64_t loc = clocs[i].loc, v = clocs[i].val;
         if (in_sect(got_sect, loc))
@@ -1644,6 +1680,11 @@ static void fix_data_pointers(void)
         if (!v) {
             wr64(outp(loc, 8), 0);
             nnull++;
+            continue;
+        }
+        if (is_prebuilt_method_cache(loc, v)) {
+            wr64(outp(loc, 8), 0);
+            ncache++;
             continue;
         }
         res_t r = resolve_target(v, 1);
@@ -1665,6 +1706,8 @@ static void fix_data_pointers(void)
     }
     note("data pointers: %d internal, %d binds, %d -> own strings, %d canonical protocols -> own, %d null\n",
          nint, nbind, nstr, nproto, nnull);
+    if (ncache)
+        note("method caches: %d prebuilt for the tvOS cache removed\n", ncache);
 }
 
 /* ---------------------------------------------------------------- code */
@@ -3103,6 +3146,7 @@ int main(int argc, char **argv)
     load_selbase();
     build_own_strings();
     build_own_protocols();
+    build_own_classes();
     build_selrefs();
     setup_got_stubs();
     collect_chains();
