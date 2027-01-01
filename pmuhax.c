@@ -164,11 +164,13 @@ static uint32_t SIG_MASKS[6] = {
 #define OLD_MOV_W1_380 0x52807001u
 #define NEW_MOV_W1_391 0x52807221u
 
-/* D2186 GPIO→register mapper (6 words). */
-static const uint32_t SIG_GPIO[6] = {
+/* D2186 GPIO→register mapper (6 words).  Word 1 merges the GPIO number into
+ * 0x400: "bfi w8,w1,#1,#8" up to tvOS 17, "orr w8,w8,w1,lsl #1" in tvOS 18. */
+static uint32_t SIG_GPIO[6] = {
     0x52808008u, 0x331f1c28u, 0x7100503fu,
     0x5a9f9108u, 0x12003d00u, 0xd65f03c0u
 };
+#define SIG_GPIO_1_V18 0x2a010508u
 
 /* Native D2207 GPIO mapper (9 instructions). */
 static const uint32_t D2207_GPIO_CAVE[9] = {
@@ -798,6 +800,13 @@ int main(int argc, char **argv)
                                    D2207_LDO_TABLE,LDO_BYTES,NULL);
     size_t n_msk  = count_words(buf,(size_t)fsz,SIG_MASKS,6,&msk_at);
     size_t n_gpio = count_words(buf,(size_t)fsz,SIG_GPIO,6,&gpio_at);
+    if (n_gpio==0) {
+        uint32_t v17=SIG_GPIO[1];
+        SIG_GPIO[1]=SIG_GPIO_1_V18;
+        n_gpio=count_words(buf+gx_foff,gx_sz,SIG_GPIO,6,&gpio_at);
+        if (n_gpio) gpio_at+=gx_foff;
+        else SIG_GPIO[1]=v17;      /* already patched, see below */
+    }
 
     int tab_done=(n_tab_old==0&&n_tab_new>=1);
 
