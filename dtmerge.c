@@ -1,10 +1,10 @@
 /*
  * dtmerge.c
  *
- * Adds iPadOS 17.x device tree properties to the iPad mini 4's 15.8.x device tree, taking them from the
- * iPad 6's 17.x device tree.
+ * Adds iPadOS 17.x or 18.x device tree properties to the iPad mini 4's 15.8.x device tree, taking them from
+ * the iPad 6's 17.x device tree or the iPad 7's 18.x one (the iPad 6 has no iPadOS 18).
  *
- * Most of what the iPad 6 has and the mini 4 lacks is iPad 6 hardware (CPU tables, SEP size, memory
+ * Most of what the donor has and the mini 4 lacks is donor hardware (CPU tables, SEP size, memory
  * protection, ...), and a device tree does not say which is which. So only the properties in rules[] are
  * taken, and everything else that is missing is listed but left alone. Nothing the mini 4 already has is
  * ever changed or removed.
@@ -13,7 +13,7 @@
  *
  * Usage:
  *   cc -O2 -Wall -Wextra -o dtmerge dtmerge.c
- *   ./dtmerge <mini 4 15.8.x DeviceTree.raw> <iPad 6 17.x DeviceTree.raw> <output DeviceTree.raw>
+ *   ./dtmerge <mini 4 15.8.x DeviceTree.raw> <iPad 6 17.x or iPad 7 18.x DeviceTree.raw> <output DeviceTree.raw>
  *
  * Takes raw device trees (no im4p). No output is written if anything does not match.
  */
@@ -37,7 +37,9 @@ enum kind { U32, U64, STRING, SYSCFG /* placeholder that iBoot reads from syscfg
 enum how {
     COPY,
     BOARD, /* the board name, taken from the mini 4's own "compatible" */
-    MEMORY /* only if both devices have the same memory class */
+    MEMORY, /* only if both devices have the same memory class */
+    OFF,    /* must be 0: a state that is only switched on for special boots */
+    CONSOLE /* the handle of the console UART. Handles differ per tree, so the mini 4's own is used */
 };
 
 /* A node that does not exist on the mini 4 is created. */
@@ -45,28 +47,53 @@ static const struct rule {
     const char *node, *prop;
     enum kind kind;
     enum how how;
+    int ios18; /* new in 18.x, so nothing is said when an iPad 6 tree lacks it */
 } rules[] = {
-    { "/", "country-of-origin", SYSCFG, COPY },
-    { "/", "target-sub-type", STRING, BOARD },
-    { "/", "device-tree-tag", STRING, COPY },
+    { "/", "country-of-origin", SYSCFG, COPY, 0 },
+    { "/", "target-sub-type", STRING, BOARD, 0 },
+    { "/", "device-tree-tag", STRING, COPY, 0 },
 
     /* Free memory (MB) at which the kernel starts closing apps. New in the 17.0 kernel. */
-    { "/defaults", "kern.memstat_pressure_mb", U32, MEMORY },
-    { "/defaults", "kern.memstat_idle_mb", U32, MEMORY },
-    { "/defaults", "kern.memstat_critical_mb", U32, MEMORY },
+    { "/defaults", "kern.memstat_pressure_mb", U32, MEMORY, 0 },
+    { "/defaults", "kern.memstat_idle_mb", U32, MEMORY, 0 },
+    { "/defaults", "kern.memstat_critical_mb", U32, MEMORY, 0 },
 
-    { "/product", "app-macho-architecture", STRING, COPY },
-    { "/product", "multiuser-sessions", U32, COPY },
-    { "/product", "has-boot-chime", U32, COPY },
-    { "/product", "has-applelpm", U32, COPY },
-    { "/product", "framebuffer-identifier", STRING, COPY }, /* not in 17.0 */
-    { "/product", "chrome-identifier", STRING, COPY },      /* not in 17.0 */
+    { "/product", "app-macho-architecture", STRING, COPY, 0 },
+    { "/product", "multiuser-sessions", U32, COPY, 0 },
+    { "/product", "has-boot-chime", U32, COPY, 0 },
+    { "/product", "has-applelpm", U32, COPY, 0 },
+    { "/product", "framebuffer-identifier", STRING, COPY, 0 }, /* not in 17.0 */
+    { "/product", "chrome-identifier", STRING, COPY, 0 },      /* not in 17.0 */
 
     /* Time limits for kernel code. Release kernels look for the node but do not know these four. */
-    { "/machine-timeouts", "interrupt-masked", U64, COPY },
-    { "/machine-timeouts", "interrupt-masked-b", U64, COPY },
-    { "/machine-timeouts", "interrupt-masked-debug-mode", U32, COPY },
-    { "/machine-timeouts", "sched-preemption-disable-mode", U32, COPY },
+    { "/machine-timeouts", "interrupt-masked", U64, COPY, 0 },
+    { "/machine-timeouts", "interrupt-masked-b", U64, COPY, 0 },
+    { "/machine-timeouts", "interrupt-masked-debug-mode", U32, COPY, 0 },
+    { "/machine-timeouts", "sched-preemption-disable-mode", U32, COPY, 0 },
+
+    /* The 18.x kernel only finds its serial console through this. Without it there is no kernel log on the
+     * UART, and with a handle that is not a UART it panics. */
+    { "/defaults", "serial-device", U32, CONSOLE, 1 },
+
+    { "/product", "has-exclaves", U32, OFF, 1 },
+    { "/product", "exclaves-enabled", U32, OFF, 1 },
+    { "/product", "has-virtualization", U32, COPY, 1 }, /* the A8 Apple TV has it too */
+
+    /* Repair environment. iBoot switches an environment on by writing each "value" below it to the property
+     * of /chosen named in "property_name", so both halves are needed. */
+    { "/chosen", "repair-environment", U32, OFF, 1 },
+    { "/chosen", "repair-history", SYSCFG, COPY, 1 },
+    { "/osenvironments/repair-environment/set-repair-env", "property_name", STRING, COPY, 1 },
+    { "/osenvironments/repair-environment/set-repair-env", "value", U32, COPY, 1 },
+
+    /* darwinOS environments, which work the same way. */
+    { "/chosen", "darwinos-security-environment", U32, OFF, 1 },
+    { "/osenvironments/macos-darwinos-environment/set-macos-darwinos-env", "property_name", STRING, COPY, 1 },
+    { "/osenvironments/macos-darwinos-environment/set-macos-darwinos-env", "value", U32, COPY, 1 },
+    { "/osenvironments/embedded-darwinos-environment/set-embedded-darwinos-env", "property_name", STRING, COPY, 1 },
+    { "/osenvironments/embedded-darwinos-environment/set-embedded-darwinos-env", "value", U32, COPY, 1 },
+    { "/osenvironments/trusted-darwinos-environment/set-trusted-darwinos-env", "property_name", STRING, COPY, 1 },
+    { "/osenvironments/trusted-darwinos-environment/set-trusted-darwinos-env", "value", U32, COPY, 1 },
 };
 #define RULES (sizeof(rules) / sizeof(rules[0]))
 
@@ -91,12 +118,19 @@ static const struct skip {
     { "/product", "primary-calibration-matrix", "display hardware" },
     { "/product", "display-backlight-compensation", "display hardware" },
     { "/product", "display-temp-compensation", "display hardware" },
-    { "/product", NULL, "feature of the iPad 6" },
+    { "/product", "ui-floating-live-app", "unclear if it is an iPad 7 feature" },
+    { "/product", NULL, "feature of the %s" },
+    { "/osenvironments/recovery-environment/image4-allow-magazine-updates", NULL,
+      "SEP nonce storage, and 15.8.x has no such property in /chosen" },
+    { "/backlight", NULL, "display hardware" },
+    { "/dock-orion", NULL, "hardware" },
     { "/buttons", NULL, "hardware" },
     { "/charger", NULL, "hardware" },
     { "/dock", NULL, "hardware" },
 };
 #define SKIPS (sizeof(skips) / sizeof(skips[0]))
+
+static const char *donor = "iPad 6"; /* what the second tree is from */
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -318,18 +352,28 @@ static void add_prop(struct node *n, const char *name, const void *data, uint32_
     n->props[n->nprops++] = p;
 }
 
+/* Parents that are missing are created as well. */
 static struct node *add_node(struct node *root, const char *path)
 {
-    if (strchr(path + 1, '/')) die("%s: its parent is not in the mini 4 tree", path);
+    const char *name = strrchr(path, '/') + 1;
+    struct node *parent = root;
+    if (name != path + 1) {
+        size_t len = (size_t)(name - path);
+        char *up = xcalloc(1, len);
+        memcpy(up, path, len - 1);
+        parent = find_node(root, up);
+        if (!parent) parent = add_node(root, up);
+        free(up);
+    }
     uint8_t handle[4];
     uint32_t max = max_handle(root);
     if (!max || max == UINT32_MAX) die("cannot number the new node %s", path);
     wr32(handle, max + 1);
     struct node *n = xcalloc(1, sizeof(*n));
-    add_prop(n, "name", path + 1, (uint32_t)strlen(path + 1) + 1, 0);
+    add_prop(n, "name", name, (uint32_t)strlen(name) + 1, 0);
     add_prop(n, "AAPL,phandle", handle, 4, 0);
-    root->kids = xrealloc(root->kids, (root->nkids + 1) * sizeof(*root->kids));
-    root->kids[root->nkids++] = n;
+    parent->kids = xrealloc(parent->kids, (parent->nkids + 1) * sizeof(*parent->kids));
+    parent->kids[parent->nkids++] = n;
     printf("  + %s (new node)\n", path);
     return n;
 }
@@ -360,6 +404,29 @@ static int same_value(struct node *a, struct node *b, const char *path, const ch
            !memcmp(value(p), value(q), p->len);
 }
 
+/* The one node iBoot and the kernel use as the console. */
+static void find_console(const struct node *n, const struct node **found)
+{
+    if (find_prop(n, "boot-console")) {
+        if (*found) die("%s and %s are both marked as the console", node_name(*found), node_name(n));
+        *found = n;
+    }
+    for (uint32_t i = 0; i < n->nkids; i++) find_console(n->kids[i], found);
+}
+
+/* The handle of the console UART. "compatible" is what the kernel picks its driver by. */
+static const struct prop *console(const struct node *root, const char *who, const struct prop **compatible)
+{
+    const struct node *n = NULL;
+    find_console(root, &n);
+    if (!n) die("the %s tree has no console UART", who);
+    const struct prop *h = find_prop(n, "AAPL,phandle");
+    *compatible = find_prop(n, "compatible");
+    if (!h || h->placeholder || h->len != 4 || !is_string(*compatible) || !find_prop(n, "reg"))
+        die("the console UART in the %s tree is incomplete", who);
+    return h;
+}
+
 static void check_kind(const struct rule *r, const struct prop *p)
 {
     int ok = 0;
@@ -371,7 +438,7 @@ static void check_kind(const struct rule *r, const struct prop *p)
         ok = p->placeholder && p->len > 7 && !memcmp(value(p), "syscfg/", 7) && !value(p)[p->len - 1];
         break;
     }
-    if (!ok) die("%s %s in the iPad 6 tree is not of the expected type", r->node, r->prop);
+    if (!ok) die("%s %s in the %s tree is not of the expected type", r->node, r->prop, donor);
 }
 
 static void print_value(const struct rule *r, const uint8_t *v)
@@ -381,7 +448,7 @@ static void print_value(const struct rule *r, const uint8_t *v)
     else printf("\"%s\"", (const char *)v);
 }
 
-static unsigned merge(struct node *mini, struct node *ipad)
+static unsigned merge(struct node *mini, struct node *ipad, int ios18)
 {
     int same_memory = same_value(mini, ipad, "/defaults", "kern.max_task_pmem") &&
                       same_value(mini, ipad, "/product", "device-perf-memory-class");
@@ -396,7 +463,7 @@ static unsigned merge(struct node *mini, struct node *ipad)
             continue;
         }
         if (!p) {
-            printf("  - %s %s: not in this iPad 6 tree\n", r->node, r->prop);
+            if (!r->ios18 || ios18) printf("  - %s %s: not in this %s tree\n", r->node, r->prop, donor);
             continue;
         }
         check_kind(r, p);
@@ -408,9 +475,19 @@ static unsigned merge(struct node *mini, struct node *ipad)
         }
         if (r->how == BOARD) {
             if (strcmp((const char *)v, board(ipad)))
-                die("%s %s is not the iPad 6's board name", r->node, r->prop);
+                die("%s %s is not the %s's board name", r->node, r->prop, donor);
             v = (const uint8_t *)board(mini);
             len = (uint32_t)strlen(board(mini)) + 1;
+        }
+        if (r->how == OFF && rd32(v)) die("%s %s is %u in the %s tree, not 0", r->node, r->prop, rd32(v), donor);
+        if (r->how == CONSOLE) {
+            const struct prop *theirs, *ours;
+            if (memcmp(v, value(console(ipad, donor, &theirs)), 4))
+                die("%s %s is not the %s's console UART", r->node, r->prop, donor);
+            v = value(console(mini, "mini 4", &ours));
+            if (strcmp((const char *)value(theirs), (const char *)value(ours)))
+                die("the mini 4's console UART is a %s, not a %s", (const char *)value(ours),
+                    (const char *)value(theirs));
         }
         if (!to) to = add_node(mini, r->node);
         add_prop(to, r->prop, v, len, p->placeholder);
@@ -437,10 +514,12 @@ static void left_out(const char *path, const char *prop)
             why = skips[i].why;
             break;
         }
-    printf("  - %s%s%s: %s\n", path, prop ? " " : " (node)", prop ? prop : "", why);
+    const char *who = strstr(why, "%s"); /* only ever at the end */
+    printf("  - %s%s%s: %.*s%s\n", path, prop ? " " : " (node)", prop ? prop : "",
+           (int)(who ? (size_t)(who - why) : strlen(why)), why, who ? donor : "");
 }
 
-/* List what the iPad 6 has and the merged tree still lacks. Returns how much of it is below /arm-io, which
+/* List what the donor has and the merged tree still lacks. Returns how much of it is below /arm-io, which
  * is all hardware and only counted. */
 static unsigned report(const struct node *mini, const struct node *ipad, const char *path)
 {
@@ -482,23 +561,27 @@ int main(int argc, char **argv)
 {
     if (argc != 4) {
         fprintf(stderr,
-                "usage: %s <mini 4 15.8.x DeviceTree.raw> <iPad 6 17.x DeviceTree.raw> <output DeviceTree.raw>\n",
+                "usage: %s <mini 4 15.8.x DeviceTree.raw> <iPad 6 17.x or iPad 7 18.x DeviceTree.raw> "
+                "<output DeviceTree.raw>\n",
                 argv[0]);
         return 1;
     }
-    struct buf in, donor;
-    struct node *mini = load_tree(argv[1], &in), *ipad = load_tree(argv[2], &donor);
+    struct buf in, in2;
+    struct node *mini = load_tree(argv[1], &in), *ipad = load_tree(argv[2], &in2);
     if (!has_model(mini, "iPad5,1", "iPad5,2")) die("%s is not an iPad mini 4 device tree", argv[1]);
-    if (!has_model(ipad, "iPad7,5", "iPad7,6")) die("%s is not an iPad 6 device tree", argv[2]);
+    int ios18 = has_model(ipad, "iPad7,11", "iPad7,12");
+    if (ios18) donor = "iPad 7";
+    else if (!has_model(ipad, "iPad7,5", "iPad7,6"))
+        die("%s is not an iPad 6 or iPad 7 device tree", argv[2]);
     const struct prop *tag = find_prop(ipad, "device-tree-tag");
-    if (!is_string(tag)) die("%s has no device-tree-tag, so it is not from 17.x", argv[2]);
+    if (!is_string(tag)) die("%s has no device-tree-tag, so it is not from 17.x or later", argv[2]);
 
     struct buf same = serialize(mini);
     if (same.len != in.len || memcmp(same.p, in.p, in.len)) die("%s cannot be rebuilt exactly", argv[1]);
 
     printf("Mini 4: %s, %zu bytes\n", board(mini), in.len);
-    printf("iPad 6: %s, %s\n\nMerging:\n", board(ipad), (const char *)value(tag));
-    unsigned added = merge(mini, ipad);
+    printf("%s: %s, %s\n\nMerging:\n", donor, board(ipad), (const char *)value(tag));
+    unsigned added = merge(mini, ipad, ios18);
     printf("\nLeft out:\n");
     unsigned hw = report(mini, ipad, "");
     printf("  - %u more in /arm-io and /cpus: hardware\n", hw);
