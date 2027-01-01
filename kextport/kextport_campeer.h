@@ -12,7 +12,7 @@
  * one-instruction accessor for each field, and the receiver's copy of that
  * accessor holds the new offset. */
 struct peer_call_site { size_t word;uint64_t callee; };
-struct peer_kext { char bundle[128];struct code_image code[2];struct peer_call_site *calls;size_t ncalls; };
+struct peer_kext { char bundle[128];struct code_image code[2];struct peer_call_site *calls;size_t ncalls;uint32_t *loose[2]; };
 static struct peer_kext *peers;static unsigned npeers;
 static bool camera_peer_mode;
 static struct kernel *peer_kernel[2];
@@ -87,13 +87,33 @@ static void load_peers(struct kernel *src,struct kernel *dst) {
     }
     printf("Camera reference has no H6 driver; using callers in %u kexts common to donor and receiver\n",npeers);
 }
-static uint64_t peer_binding(struct camera_provider *p,uint64_t value,unsigned need,unsigned *sites) {
-    static const size_t sizes[]={32,24,16};
+/* The same code with field offsets and small constants left out. The caller's
+ * own objects can grow without its code changing otherwise (AppleJPEGDriver in
+ * 17.4); which function it calls does not depend on those offsets. */
+static uint32_t *loose_code(const struct code_image *c) {
+    uint32_t *out=malloc(c->count*4);if(!out){perror("malloc");exit(1);}
+    for(size_t i=0;i<c->count;i++) {
+        uint32_t w=c->raw[i],n=c->norm[i];
+        if((w&0x3b000000)==0x39000000 || (w&0x7f800000)==0x11000000)n&=~(4095U<<10);
+        else if((w&0x3a000000)==0x28000000)n&=~(127U<<15);
+        else if((w&0x3b200000)==0x38000000)n&=~(511U<<12);
+        out[i]=n;
+    }
+    return out;
+}
+static uint64_t peer_sites(struct camera_provider *p,uint64_t value,bool loose,unsigned *sites) {
+    static const size_t exact_sizes[]={32,24,16},loose_sizes[]={32,24,12};
+    const size_t *sizes=loose?loose_sizes:exact_sizes;
     uint64_t target=0;*sites=0;
     for(unsigned n=0;n<npeers;n++) {
-        struct code_image *a=&peers[n].code[0],*b=&peers[n].code[1];
+        struct code_image *a=&peers[n].code[0],*b=&peers[n].code[1],la,lb;
         for(size_t c=0;c<peers[n].ncalls;c++) {
             if(peers[n].calls[c].callee!=value)continue;
+            if(loose) {
+                for(unsigned k=0;k<2;k++)if(!peers[n].loose[k])peers[n].loose[k]=loose_code(&peers[n].code[k]);
+                la=peers[n].code[0];la.norm=peers[n].loose[0];lb=peers[n].code[1];lb.norm=peers[n].loose[1];
+                a=&la;b=&lb;
+            }
             size_t i=peers[n].calls[c].word;
             uint64_t found=0;
             for(unsigned z=0;z<3 && !found;z++)for(size_t start=i>=sizes[z]-1?i-(sizes[z]-1):0;start<=i && start+sizes[z]<=a->count;start++) {
@@ -113,11 +133,22 @@ static uint64_t peer_binding(struct camera_provider *p,uint64_t value,unsigned n
             target=found;(*sites)++;
         }
     }
-    return *sites>=need ? target : 0;
+    return target;
+}
+static uint64_t peer_binding(struct camera_provider *p,uint64_t value,unsigned need,unsigned *sites) {
+    uint64_t target=peer_sites(p,value,false,sites);
+    if(*sites>=need)return target;
+    if(need<PEER_MIN_SITES)return 0;
+    /* Weaker evidence: only as a last resort, and never against the exact one. */
+    uint64_t loose=peer_sites(p,value,true,sites);
+    if(*sites<need || (target && target!=loose))return 0;
+    printf("  Callers of %llx only match without their field offsets (%u call sites)\n",(unsigned long long)value,*sites);
+    return loose;
 }
 
 /* ---- IOSurface fields read inline by the camera ---- */
 struct surface_field { unsigned offset,size,moved;bool known; };
+#define NOT_A_BIT 8u
 static struct surface_field surface_fields[128];static unsigned nsurface_fields;
 
 /* LDR{B,H,W,X} (unsigned offset) of a general register. */
@@ -143,7 +174,10 @@ static void learn_surface_fields(struct camera_provider *p) {
             f=&surface_fields[nsurface_fields++];*f=(struct surface_field){.offset=offset,.size=size};
         }
         uint64_t target=peer_binding(p,a.base+i*4,1,&sites); /* its shape is checked too */
-        if(!target || !field_accessor(b,(target-b->base)/4,&at,&width) || width!=size)continue;
+        if(!target || !field_accessor(b,(target-b->base)/4,&at,&width))continue;
+        /* 17.4 made some 32-bit sizes 64-bit; the low half is still at the same
+         * place, and a camera surface is far smaller than 4 GB. */
+        if(width!=size && !(size==2 && width==3))continue;
         if(f->known && f->moved!=at){fprintf(stderr,"IOSurface field %x moved to both %x and %x\n",offset,f->moved,at);exit(1);}
         f->known=true;f->moved=at;
     }
@@ -153,10 +187,100 @@ static bool is_surface_field(unsigned offset,unsigned size) {
     for(unsigned i=0;i<nsurface_fields;i++)if(surface_fields[i].offset==offset && surface_fields[i].size==size)return true;
     return false;
 }
+/* 17.4 packs flags that had a byte each into bits. Nobody else calls their
+ * accessors, so find one by its neighbours: IOSurface keeps its one-line methods
+ * in the same order. The run around it (two before, four after) must exist once
+ * on each side, and methods that end in a kernel call must call the same one
+ * (17.4 also replaced IOSurface's recursive locks by plain ones). */
+struct tiny { char kind;unsigned words,offset,bit;uint64_t import; };
+static bool tiny_method(struct kernel *k,struct code_image *c,size_t i,struct tiny *t) {
+    unsigned size;
+    if(i+3>c->count || !field_load(c->raw[i],&t->offset,&size) || (c->raw[i]>>5&31))return false;
+    uint32_t a=c->raw[i],b=c->raw[i+1];
+    t->words=2;t->bit=NOT_A_BIT;t->import=0;
+    if(!(a&31) && b==0xd65f03c0) { t->kind=(char)('0'+size);return true; }
+    if(!(a&31) && size==3 && (b&0xfc000000)==0x14000000) {
+        t->kind='t';t->import=camera_stub_import(k,c->base+(i+1)*4+(uint64_t)(sx(b&0x3ffffff,26)*4));return t->import!=0;
+    }
+    /* ldrb w8,[x0,#n]; ubfx w0,w8,#bit,#1; ret */
+    if((a&31)==8 && !size && (b&0xffc003ff)==0x53000100 && (b>>16&63)==(b>>10&63) && (b>>10&63)<8 && c->raw[i+2]==0xd65f03c0) {
+        t->kind='0';t->words=3;t->bit=b>>10&63;return true;
+    }
+    return false;
+}
+#define TINY_BEFORE 2
+#define TINY_RUN 7
+static bool tiny_run(struct kernel *k,struct code_image *c,size_t i,struct tiny run[TINY_RUN]) {
+    size_t at=i;
+    for(int n=TINY_BEFORE;n<TINY_RUN;n++) { if(!tiny_method(k,c,at,&run[n]))return false;at+=run[n].words; }
+    at=i;
+    for(int n=TINY_BEFORE-1;n>=0;n--) {
+        bool found=false;
+        for(unsigned words=2;words<=3 && !found;words++)
+            found=at>words && tiny_method(k,c,at-words,&run[n]) && run[n].words==words;
+        if(!found)return false;
+        at-=run[n].words;
+    }
+    return true;
+}
+static bool same_import(struct kernel *src,uint64_t from,struct kernel *dst,uint64_t to) {
+    static const char recursive[]="_IORecursiveLock";
+    if(named_symbol(src,dst,from)==to)return true;
+    for(uint32_t i=0;i<src->nsyms;i++) {
+        const uint8_t *s=src->data+src->symoff+i*16;
+        const char *a=(char *)src->data+src->stroff+u32(s);
+        if(u64(s+8)!=from || strncmp(a,recursive,sizeof(recursive)-1))continue;
+        for(uint32_t j=0;j<dst->nsyms;j++) {
+            const uint8_t *d=dst->data+dst->symoff+j*16;
+            const char *b=(char *)dst->data+dst->stroff+u32(d);
+            if(u64(d+8)==to && !strncmp(b,"_IOLock",7) && !strcmp(b+7,a+sizeof(recursive)-1))return true;
+        }
+    }
+    return false;
+}
+static unsigned tiny_find(struct kernel *k,struct code_image *c,const struct tiny want[TINY_RUN],bool source,struct tiny *out) {
+    unsigned hits=0;
+    for(size_t i=8;i<c->count;i++) {
+        struct tiny run[TINY_RUN];int n=0;
+        if(!tiny_run(k,c,i,run))continue;
+        while(n<TINY_RUN && run[n].kind==want[n].kind && (!want[n].import ||
+              (source?want[n].import==run[n].import:same_import(peer_kernel[0],want[n].import,k,run[n].import))))n++;
+        if(n==TINY_RUN){*out=run[TINY_BEFORE];hits++;}
+    }
+    return hits;
+}
+static bool surface_flag_bit(struct camera_provider *p,unsigned offset,unsigned *moved,unsigned *bit) {
+    static struct code_image a;struct tiny want[TINY_RUN],found;bool result=false;
+    private_code_image(peer_kernel[0],&p->source,&a);
+    for(size_t i=8;i<a.count && !result;i++)
+        if(tiny_run(peer_kernel[0],&a,i,want) && want[TINY_BEFORE].kind=='0' && want[TINY_BEFORE].bit==NOT_A_BIT &&
+           want[TINY_BEFORE].offset==offset && tiny_find(peer_kernel[0],&a,want,true,&found)==1 &&
+           tiny_find(peer_kernel[1],&p->code.code[1],want,false,&found)==1) {
+            *moved=found.offset;*bit=found.bit;result=true;
+        }
+    free(a.raw);free(a.norm);return result;
+}
+static bool writes_register(uint32_t w,unsigned r);
+/* The register is written again before it is read, on this path. */
+static bool register_dead(struct code_image *c,size_t i,unsigned r) {
+    for(unsigned n=0;n<16 && i<c->count;n++,i++) {
+        uint32_t w=c->raw[i];bool reads;
+        if((w&0xfc000000)==0x14000000) { i+=(size_t)sx(w&0x3ffffff,26)-1;continue; }
+        if((w&0xfc000000)==0x94000000)return r>8 && r<19;
+        if((w&0x7c000000)==0x14000000 || (w&0xff000010)==0x54000000 || (w&0x7c000000)==0x34000000 || (w&0xfe000000)==0xd6000000)return false;
+        if((w&0x1f800000)==0x12800000)reads=(w>>29&3)==3 && (w&31)==r;                       /* mov */
+        else if((w&0x3b000000)==0x39000000)reads=(w>>5&31)==r || (!(w>>22&3) && (w&31)==r);  /* load, store */
+        else reads=((w&31)==r && !writes_register(w,r)) || (w>>5&31)==r || (w>>10&31)==r || (w>>16&31)==r;
+        if(reads)return false;
+        if(writes_register(w,r))return true;
+    }
+    return false;
+}
 /* New offset of a field. When nobody else calls its accessor, accept the shift
  * shared by the nearest known field on each side, provided the receiver has
  * exactly one accessor for the resulting offset. */
-static unsigned moved_surface_field(struct camera_provider *p,unsigned offset,unsigned size) {
+static unsigned moved_surface_field(struct camera_provider *p,unsigned offset,unsigned size,unsigned *bit) {
+    unsigned moved;*bit=NOT_A_BIT;
     const struct surface_field *below=NULL,*above=NULL;
     for(unsigned i=0;i<nsurface_fields;i++) {
         const struct surface_field *f=&surface_fields[i];if(!f->known)continue;
@@ -170,6 +294,7 @@ static unsigned moved_surface_field(struct camera_provider *p,unsigned offset,un
         for(size_t i=1;i<b->count;i++)if(field_accessor(b,i,&at,&width) && at==want && width==size)hits++;
         if(hits==1)return want;
     }
+    if(!size && surface_flag_bit(p,offset,&moved,bit))return moved;
     fprintf(stderr,"Cannot locate IOSurface field %x (%u bytes) in the receiver\n",offset,1U<<size);exit(1);
 }
 static bool surface_method(uint64_t value) {
@@ -290,16 +415,29 @@ static void rebind_surface_fields(uint8_t *out,struct placement *pl) {
             }
     }
     for(size_t i=0;i<c->count;i++) {
-        unsigned offset,size,moved;uint32_t w=c->raw[i];
+        unsigned offset,size,moved,bit;uint32_t w=c->raw[i];
         if(!field_load(w,&offset,&size) || size>2 || (w>>5&31)==31 || !is_surface_field(offset,size) ||
            !holds_surface(c,i,w>>5&31,makers,nmakers))continue;
-        moved=moved_surface_field(p,offset,size);sites++;
+        moved=moved_surface_field(p,offset,size,&bit);sites++;
         uint64_t delta=i*4;struct exec_chunk *chunk=pl->nchunks>1?chunk_for(pl,delta):NULL;
         uint64_t fo=chunk?chunk->out_fo+delta-chunk->donor_off:pl->texec_fo+delta;
         if(read32(out+fo)!=w || moved&((1U<<size)-1) || moved>>size>4095) {
             fprintf(stderr,"Cannot patch IOSurface field access at %llx\n",(unsigned long long)(c->base+delta));exit(1);
         }
         write32(out+fo,(w&~(4095U<<10))|(moved>>size)<<10);
+        if(bit!=NOT_A_BIT) {
+            /* cbz/cbnz of the byte becomes tbz/tbnz of its bit */
+            uint32_t test=i+1<c->count?c->raw[i+1]:0,now=read32(out+fo+4);
+            int64_t to=sx(test>>5&0x7ffff,19),d=sx(now>>5&0x7ffff,19);
+            if((test&0xfe000000)!=0x34000000 || (test&31)!=(w&31) || (now&0xff00001f)!=(test&0xff00001f) ||
+               (chunk && chunk_for(pl,delta+4)!=chunk) || d<-8192 || d>8191 ||
+               !register_dead(c,i+2,w&31) || !register_dead(c,(size_t)((int64_t)i+1+to),w&31)) {
+                fprintf(stderr,"Camera uses IOSurface flag %x in an unexpected way at %llx\n",offset,(unsigned long long)(c->base+delta));exit(1);
+            }
+            write32(out+fo+4,0x36000000|(test&0x0100001f)|bit<<19|((uint32_t)d&0x3fff)<<5);
+            printf("  IOSurface flag +%x -> bit %u of +%x at %llx\n",offset,bit,moved,(unsigned long long)(c->base+delta));
+            continue;
+        }
         printf("  IOSurface field +%x -> +%x at %llx\n",offset,moved,(unsigned long long)(c->base+delta));
     }
     if(!sites){fprintf(stderr,"No inline IOSurface field access found; unexpected camera driver\n");exit(1);}

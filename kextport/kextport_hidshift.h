@@ -1,33 +1,50 @@
 /*
  * Oscar HID vtable shift (Darwin 21 donor -> Darwin 22 receiver).
  *
- * Darwin 22 added one virtual method to the end of IOHIDEventService, so every
+ * Darwin 22 added one virtual method to the end of IOHIDEventService (and
+ * Darwin 23.4 a second one), so every
  * method AppleEmbeddedHIDEventService and its subclasses add after it moved up
- * one slot.  A graft that keeps the donor's vtable layout is then called
+ * that many slots.  A graft that keeps the donor's vtable layout is then called
  * through the wrong slots by the receiver's IOHIDFamily: at start it asks for
  * "Orientation" and gets the placement, then asks for "Placement" and runs an
  * event dispatch method with garbage arguments.
  *
  * check_vtable() records where the receiver's base vtable grew.  This module
- * then, for AppleOscar's HID service classes only:
- *   1. moves the slots after the insertion point up by one and fills the gap
- *      with the receiver's own method (the null entry clang emits after each
- *      kext vtable becomes the last slot);
- *   2. adds the newly used slot to the KASLR table;
+ * then, for the HID service classes of the kexts in hidshift_specs only:
+ *   1. moves the slots after the insertion point up and fills the gap with the
+ *      receiver's own methods.  The null entry clang emits after each kext
+ *      vtable becomes a slot, and with two methods also the first word of the
+ *      next vtable's header (offset to top): only RTTI, which kexts do not
+ *      have, would read it;
+ *   2. adds the newly used slots to the KASLR table;
  *   3. raises the slot offset in Oscar's own virtual calls on those classes.
  *
  * Nothing is addressed by fixed offset.  Tables are recognised by the donor
  * base methods they inherit, call sites by which class's code they are in.
- * Any count that is not what the 15.8.x AppleOscar has aborts the graft.
+ * Any count that is not what the 15.8.x kext has aborts the graft.
  *
  * Included by kextport-tvos.c after translate().
  */
 #ifndef KEXTPORT_HIDSHIFT_H
 #define KEXTPORT_HIDSHIFT_H
 
-#define HIDSHIFT_TABLES   6u   /* HIDEventService, Accel, Gyro, Compass, Pressure, CMA */
-#define HIDSHIFT_CALLS    9u   /* "ldr xN,[vtable,#slot]" on the service itself */
-#define HIDSHIFT_SUPERS   1u   /* CMA's direct call into the parent's table */
+#define HIDSHIFT_TABLES   6u   /* most tables in one kext */
+#define HIDSHIFT_SLOTS    2u   /* most methods inserted */
+
+/* What each donor kext is known to contain. */
+struct hidshift_spec {
+    const char *kext;
+    unsigned tables;   /* classes derived from the grown base */
+    unsigned calls;    /* "ldr xN,[vtable,#slot]" on the service itself */
+    unsigned supers;   /* direct calls into another table of the same kext */
+};
+static const struct hidshift_spec hidshift_specs[] = {
+    { "AppleOscar", 6, 9, 1 },           /* HIDEventService, Accel, Gyro, Compass, Pressure, CMA */
+    /* AppleMesaShim adds no methods and calls none of the moved ones; its code
+     * lies among other classes that use the same slot numbers for their own
+     * methods, so the call scan is replaced by a check that it inherits them. */
+    { "AppleBiometricSensor", 1, 0, 0 },
+};
 
 struct hid_table { uint64_t vm; unsigned slots; };
 
@@ -36,14 +53,29 @@ static uint64_t hid_src(struct kernel *k,uint64_t vm) {
     if(f<0 || k->len-(uint64_t)f<8){fprintf(stderr,"HID shift: address %llx not in donor\n",(unsigned long long)vm);exit(1);}
     return u64(k->data+f);
 }
-static uint8_t *hid_out(uint8_t *out,struct placement *pl,struct seg_info *dc,uint64_t vm,uint64_t *slot) {
-    uint64_t v=pl->dconst_vm+(vm-dc->vmaddr),f=pl->dconst_fo+(vm-dc->vmaddr);
-    if(pl->nro && !ro_location(pl,vm,8,&v,&f)){fprintf(stderr,"HID shift: vtable slot crosses an extent\n");exit(1);}
-    *slot=v; return out+f;
+/* Slot s of the output's copy of a table.  Slots past the donor's last one are
+ * found from the table itself: what follows it may have been placed elsewhere. */
+static uint8_t *hid_out(uint8_t *out,struct placement *pl,struct seg_info *dc,uint64_t table,unsigned s,uint64_t *slot) {
+    uint64_t v=pl->dconst_vm+(table-dc->vmaddr),f=pl->dconst_fo+(table-dc->vmaddr);
+    if(pl->nro) {
+        const struct ro_page *r=NULL;
+        for(unsigned i=0;i<pl->nro && !r;i++)if(table>=pl->ro[i].lo && table<pl->ro[i].hi)r=&pl->ro[i];
+        if(r && table+(s+1)*8ULL>r->hi+r->room && pass_argv && !getenv(HIDSHIFT_ROOM_ENV)) {
+            /* Nothing has been written yet: start this pass again with room. */
+            printf("  HID vtables: packed too tightly for the added methods, repeating this pass with room\n");
+            fflush(stdout);
+            if(!setenv(HIDSHIFT_ROOM_ENV,"1",1))execv(pass_argv[0],pass_argv);
+            perror("repeat pass");exit(1);
+        }
+        if(!r || table+(s+1)*8ULL>r->hi+r->room || !ro_location(pl,table,8,&v,&f)) {
+            fprintf(stderr,"HID shift: no room for slot %u of the vtable\n",s);exit(1);
+        }
+    }
+    *slot=v+s*8ULL; return out+f+s*8ULL;
 }
 
 /* Returns the number of KASLR offsets written to new_offsets. */
-static int shift_oscar_hid_vtables(uint8_t *out,struct kernel *src,struct kernel *dst,
+static int shift_hid_vtables(const struct hidshift_spec *spec,uint8_t *out,struct kernel *src,struct kernel *dst,
                                    struct kext_info *ki,struct placement *pl,
                                    uint64_t kaslr_base,uint32_t *new_offsets) {
     struct seg_info *dc=NULL,*te=NULL;
@@ -51,15 +83,20 @@ static int shift_oscar_hid_vtables(uint8_t *out,struct kernel *src,struct kernel
         if(!strcmp(ki->segs[i].name,"__DATA_CONST"))dc=&ki->segs[i];
         if(!strcmp(ki->segs[i].name,"__TEXT_EXEC"))te=&ki->segs[i];
     }
-    if(!dc || !te || pl->nchunks>1){fprintf(stderr,"HID shift: unsupported AppleOscar layout\n");exit(1);}
+    if(!dc || !te || pl->nchunks>1){fprintf(stderr,"HID shift: unsupported %s layout\n",spec->kext);exit(1);}
 
-    /* The longest grown base is the direct parent of Oscar's HID classes. */
+    /* The longest grown base is the direct parent of the kext's HID classes. */
     const struct vtable_growth *g=NULL;
     for(unsigned i=0;i<nvtable_growth;i++)
         if(vtable_growth[i].shifted && (!g || vtable_growth[i].slots>g->slots))g=&vtable_growth[i];
-    if(!g){printf("  HID vtables: receiver base layout unchanged, no shift\n");return 0;}
-    unsigned ins=g->first;
-    uint64_t gap=u64(dst->data+vm_to_fileoff(dst,g->dst+(ins+2)*8));
+    if(!g) {
+        /* A base that is longer in any other way must not pass for unchanged. */
+        if(nvtable_growth){fprintf(stderr,"HID shift: the receiver's HID classes changed in an unknown way\n");exit(1);}
+        printf("  HID vtables: receiver base layout unchanged, no shift\n");return 0;
+    }
+    unsigned ins=g->first,by=g->by;uint64_t gap[HIDSHIFT_SLOTS];
+    if(!by || by>HIDSHIFT_SLOTS){fprintf(stderr,"HID shift: %u methods inserted, at most %u supported\n",by,HIDSHIFT_SLOTS);exit(1);}
+    for(unsigned i=0;i<by;i++)gap[i]=u64(dst->data+vm_to_fileoff(dst,g->dst+(ins+i+2)*8));
 
     /* 1. Find the tables: same donor methods in the slots just after the
      *    insertion point as the donor's parent class. */
@@ -75,14 +112,21 @@ static int shift_oscar_hid_vtables(uint8_t *out,struct kernel *src,struct kernel
         if(nt==HIDSHIFT_TABLES){fprintf(stderr,"HID shift: too many vtables\n");exit(1);}
         t[nt++]=(struct hid_table){a+16,n};
     }
-    if(nt!=HIDSHIFT_TABLES){fprintf(stderr,"HID shift: %u vtables, expected %u\n",nt,HIDSHIFT_TABLES);exit(1);}
+    if(nt!=spec->tables){fprintf(stderr,"HID shift: %u vtables, expected %u\n",nt,spec->tables);exit(1);}
+
+    bool inherits=!spec->calls && !spec->supers;
+    for(unsigned i=0;i<nt && inherits;i++)
+        for(unsigned s=ins;s<t[i].slots;s++)
+            if(t[i].slots!=g->slots || hid_src(src,t[i].vm+s*8)!=hid_src(src,g->src+(s+2)*8)) {
+                fprintf(stderr,"HID shift: %s overrides a moved method\n",spec->kext);exit(1);
+            }
 
     /* 2. Code range of each group of classes, from their own methods.  The
      *    parent's and sensors' methods are one block; CMA's are another, after
      *    the unrelated AppleOscarUserClient and AppleOscarCPU code. */
     struct { uint64_t lo,hi; } range[HIDSHIFT_TABLES]; unsigned nr=0;
     uint64_t te_end=te->vmaddr+te->filesize;
-    for(unsigned i=0;i<nt;i++) {
+    for(unsigned i=0;i<nt && !inherits;i++) {
         uint64_t lo=UINT64_MAX,hi=0;
         for(unsigned s=0;s<t[i].slots;s++) {
             uint64_t v=hid_src(src,t[i].vm+s*8);
@@ -104,7 +148,7 @@ static int shift_oscar_hid_vtables(uint8_t *out,struct kernel *src,struct kernel
         range[nr].lo=lo;range[nr++].hi=end;
     }
 
-    /* 3. Raise the slot offset in Oscar's own calls. */
+    /* 3. Raise the slot offset in the kext's own calls. */
     unsigned calls=0,supers=0; uint32_t lo=ins*8,hi=t[0].slots*8;
     for(unsigned i=0;i<nr;i++) {
         for(uint64_t pc=range[i].lo;pc<range[i].hi;pc+=4) {
@@ -135,30 +179,31 @@ static int shift_oscar_hid_vtables(uint8_t *out,struct kernel *src,struct kernel
             if(!match)continue;
             uint64_t of=pl->texec_fo+(pc-te->vmaddr);
             if(u32(out+of)!=w){fprintf(stderr,"HID shift: call at %llx was already changed\n",(unsigned long long)pc);exit(1);}
-            write32(out+of,w+(1u<<10));
+            write32(out+of,w+(by<<10));
         }
     }
-    if(calls!=HIDSHIFT_CALLS || supers!=HIDSHIFT_SUPERS) {
+    if(calls!=spec->calls || supers!=spec->supers) {
         fprintf(stderr,"HID shift: found %u calls and %u super calls, expected %u and %u\n",
-                calls,supers,HIDSHIFT_CALLS,HIDSHIFT_SUPERS);exit(1);
+                calls,supers,spec->calls,spec->supers);exit(1);
     }
 
     /* 4. Move the slots. */
     int added=0; uint64_t vm;
     for(unsigned i=0;i<nt;i++) {
         for(unsigned s=t[i].slots;s<t[i].slots+3;s++)
-            if(hid_src(src,t[i].vm+s*8) || u64(hid_out(out,pl,dc,t[i].vm+s*8,&vm))) {
+            if(hid_src(src,t[i].vm+s*8) || (s<t[i].slots+by && u64(hid_out(out,pl,dc,t[i].vm,s,&vm)))) {
                 fprintf(stderr,"HID shift: no free slot after vtable\n");exit(1);
             }
-        for(unsigned s=t[i].slots;s>ins;s--) {
-            uint64_t v=u64(hid_out(out,pl,dc,t[i].vm+(s-1)*8,&vm));
-            memcpy(hid_out(out,pl,dc,t[i].vm+s*8,&vm),&v,8);
-            if(s==t[i].slots)new_offsets[added++]=(uint32_t)(vm-kaslr_base);
+        for(unsigned s=t[i].slots+by-1;s>=ins+by;s--) {
+            uint64_t v=u64(hid_out(out,pl,dc,t[i].vm,s-by,&vm));
+            memcpy(hid_out(out,pl,dc,t[i].vm,s,&vm),&v,8);
+            if(s>=t[i].slots)new_offsets[added++]=(uint32_t)(vm-kaslr_base);
         }
-        memcpy(hid_out(out,pl,dc,t[i].vm+ins*8,&vm),&gap,8);
+        for(unsigned s=0;s<by;s++)memcpy(hid_out(out,pl,dc,t[i].vm,ins+s,&vm),&gap[s],8);
     }
-    printf("  HID vtables: %u tables shifted at slot %u (+%x), %u calls and %u super call adjusted\n",
-           nt,ins,ins*8,calls,supers);
+    printf("  HID vtables: %u tables shifted at slot %u (+%x)",nt,ins,ins*8);
+    if(by>1)printf(" by %u",by);
+    printf(", %u calls and %u super call adjusted\n",calls,supers);
     return added;
 }
 

@@ -11,6 +11,7 @@ static bool ro_location(const struct placement *p,uint64_t source,uint64_t size,
     }
     return false;
 }
+static uint64_t ro_size(const struct ro_page *r) { return r->hi-r->lo+r->room; }
 static bool loader_ro_section(const char *name) {
     return !strcmp(name,"__mod_init_func") || !strcmp(name,"__mod_term_func") ||
            !strcmp(name,"__kalloc_type") || !strcmp(name,"__kalloc_var");
@@ -26,7 +27,7 @@ static void assign_ro_group(struct placement *p,unsigned first,unsigned pages,
         struct ro_page *r=&p->ro[i];if(r->assigned || (primary && !r->primary))continue;
         if(!found)residue=r->lo&15;
         uint64_t padding=((r->lo&15)-(residue+bytes))&15;
-        bytes+=padding+r->hi-r->lo;found++;
+        bytes+=padding+ro_size(r);found++;
     }
     struct gap *g=NULL;uint64_t best_skip=0;
     for(int i=0;i<npool;i++) {
@@ -45,7 +46,7 @@ static void assign_ro_group(struct placement *p,unsigned first,unsigned pages,
         if(r->assigned || (primary && !r->primary))continue;
         used+=((r->lo&15)-(vm+used))&15;
         r->vm=vm+used-(r->lo-r->source);r->fo=fo+used-(r->lo-r->source);
-        r->group=group;r->assigned=true;offset++;used+=r->hi-r->lo;
+        r->group=group;r->assigned=true;offset++;used+=ro_size(r);
     }
     if(offset!=count || used!=bytes) { fprintf(stderr,"ro.h:%d exit\n",__LINE__); exit(1); }
 }
@@ -63,13 +64,13 @@ static bool fill_readonly(struct placement *p,struct gap *pool,int npool,uint64_
     for(;;) {
         unsigned pick=(unsigned)-1;uint64_t bigsize=0;
         for(unsigned i=0;i<p->nro;i++)if(!p->ro[i].assigned) {
-            uint64_t sz=p->ro[i].hi-p->ro[i].lo;
+            uint64_t sz=ro_size(&p->ro[i]);
             if(sz<single_min)continue;
             if(sz>bigsize){bigsize=sz;pick=i;}
         }
         if(pick==(unsigned)-1)break;
         uint64_t largest=0;for(int j=0;j<npool;j++)if(pool[j].size>largest)largest=pool[j].size;
-        uint64_t need=p->ro[pick].hi-p->ro[pick].lo;
+        uint64_t need=ro_size(&p->ro[pick]);
         if(need+15>largest){
             *failed_need=need;*failed_largest=largest;return false;
         }
@@ -81,7 +82,7 @@ static bool fill_readonly(struct placement *p,struct gap *pool,int npool,uint64_
         uint64_t largest=0;for(int j=0;j<npool;j++)if(pool[j].size>largest)largest=pool[j].size;
         unsigned fit=0;uint64_t bytes=0;
         while(fit<run) {
-            struct ro_page *r=&p->ro[i+fit];uint64_t next=bytes+r->hi-r->lo;
+            struct ro_page *r=&p->ro[i+fit];uint64_t next=bytes+ro_size(r);
             if(next+15>largest)break;
             bytes=next;fit++;
         }
@@ -92,7 +93,7 @@ static bool fill_readonly(struct placement *p,struct gap *pool,int npool,uint64_
     }
     for(unsigned i=0;i<p->nro;i++)if(!p->ro[i].assigned) {
         uint64_t largest=0;for(int j=0;j<npool;j++)if(pool[j].size>largest)largest=pool[j].size;
-        uint64_t need=p->ro[i].hi-p->ro[i].lo;
+        uint64_t need=ro_size(&p->ro[i]);
         if(need+15>largest){
             *failed_need=need;*failed_largest=largest;return false;
         }
@@ -103,8 +104,13 @@ static bool fill_readonly(struct placement *p,struct gap *pool,int npool,uint64_
 /* plan_readonly cuts between the two zero words that head a vtable. That is
  * harmless while neighbours share a mapping, but code may load the header
  * address and add 16 later, so move such cuts in front of the header before
- * packing the pieces apart. */
+ * packing the pieces apart.  That leaves only the null entry after the vtable
+ * in front.  When that is one slot short for the methods the receiver added,
+ * kextport_hidshift.h repeats the pass with HIDSHIFT_ROOM_ENV set, and each
+ * such piece keeps 16 free bytes (which preserves the pieces' alignment). */
+#define HIDSHIFT_ROOM_ENV "KEXTPORT_HIDSHIFT_ROOM"
 static void keep_vtable_headers(struct kernel *src,struct placement *p) {
+    unsigned room=getenv(HIDSHIFT_ROOM_ENV)?16:0;
     for(unsigned i=0;i+1<p->nro;i++) {
         struct ro_page *a=&p->ro[i],*b=&p->ro[i+1];
         if(a->assigned || b->assigned || a->hi!=b->lo || a->hi-a->lo<=8 || b->source!=b->lo)continue;
@@ -113,7 +119,7 @@ static void keep_vtable_headers(struct kernel *src,struct placement *p) {
         if(f<0 || src->len-(uint64_t)f<sizeof(head))continue;
         memcpy(head,src->data+f,sizeof(head));
         if(head[0] || head[1])continue;
-        a->hi-=8;b->lo-=8;b->source-=8;
+        a->hi-=8;a->room=room;b->lo-=8;b->source-=8;
     }
 }
 /* The default packing keeps runs of small objects together. On a tight pool
@@ -135,7 +141,7 @@ static bool fill_readonly_retry(struct kernel *src,const char *bundle_id,struct 
         for(;;) {
             uint64_t next=0;
             for(unsigned i=0;i<start->nro;i++)if(!start->ro[i].assigned) {
-                uint64_t size=start->ro[i].hi-start->ro[i].lo;
+                uint64_t size=ro_size(&start->ro[i]);
                 if(size<limit && size>next)next=size;
             }
             if(!next)break;
@@ -171,8 +177,19 @@ static void plan_readonly(struct kernel *src,struct kext_info *ki,struct placeme
          * index it with an unchanged constant (e.g. header + 0xab0).
          * Fragmenting the header away from its methods breaks that ABI.
          * Expansion provides room to retain the entire constant image. */
-        if(audio_enabled || camera_enabled) {
+        if(audio_enabled || camera_enabled || biometric_enabled) {
             if(p->nro==MAX_RO_PAGES){fprintf(stderr,"Too many RO objects\n");exit(1);}
+            /* Only classes whose vtable must grow split it, each right after
+             * its vtable and the null entry there (kextport_audioshift.h). */
+            struct audio_table t[AUDIOSHIFT_TABLES];
+            unsigned nt=audio_enabled && audio_shift.by?audio_shift_tables(src,begin,end,t):0;
+            for(unsigned k=0;k<nt;k++) {
+                uint64_t cut=t[k].vm+(t[k].slots+1)*8ULL;
+                if(p->nro+1>=MAX_RO_PAGES || cut>end){fprintf(stderr,"Cannot make room for an audio vtable\n");exit(1);}
+                p->ro[p->nro++]=(struct ro_page){.source=begin,.lo=begin,.hi=cut,.room=(audio_shift.by*8+15)&~15u,.primary=true};
+                begin=cut;
+            }
+            if(begin==end)continue;
             p->ro[p->nro++]=(struct ro_page){.source=begin,.lo=begin,.hi=end,.primary=true};
             continue;
         }
@@ -225,7 +242,7 @@ static void plan_readonly(struct kernel *src,struct kext_info *ki,struct placeme
      * combined primary need exceeds the largest free gap. */
     uint64_t primary_bytes=0;
     for(unsigned i=0;i<p->nro;i++)if(p->ro[i].primary)
-        primary_bytes+=(p->ro[i].hi-p->ro[i].lo);
+        primary_bytes+=ro_size(&p->ro[i]);
     uint64_t largest=0;
     for(int j=0;j<npool;j++)if(pool[j].size>largest)largest=pool[j].size;
     if(primary_bytes<=largest) {

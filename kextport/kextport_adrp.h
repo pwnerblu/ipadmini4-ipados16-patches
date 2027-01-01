@@ -20,6 +20,55 @@ static uint64_t exec_file(const struct placement *p,uint64_t delta) {
     }
     return p->texec_fo+delta;
 }
+/* Cases of the switch whose "br xB" is at index j, as instruction indices:
+ *      cmp  wI,#last ; b.hi default
+ *      adrp xT,table ; add xT,xT,#lo
+ *      adr  xB,base
+ *      ldrb/ldrh/ldrsw wE,[xT,xI{,lsl}]
+ *      add  xB,xB,xE{,lsl #2} ; br xB
+ * Returns their number, or 0 when the branch is not such a switch. */
+#define SWITCH_CASES 1024u
+static unsigned switch_cases(struct kernel *src,const struct seg_info *seg,const uint8_t *code,size_t count,size_t j,size_t *cases) {
+    #define SW(i) u32(code+(i)*4)
+    if(j<6)return 0;
+    unsigned b=SW(j)>>5&31;uint32_t add=SW(j-1),load=SW(j-2);
+    if((add&0xffe0f3ff)!=(0x8b000000|b<<5|b))return 0;                    /* add xB,xB,xE,lsl #0/#4/.. */
+    unsigned shift=add>>10&63,size;
+    if(shift!=0 && shift!=2)return 0;
+    if((load&31)!=(add>>16&31))return 0;
+    if((load&0xffe00c00)==0x38600800)size=1;                              /* ldrb */
+    else if((load&0xffe00c00)==0x78600800)size=2;                         /* ldrh */
+    else if((load&0xffe00c00)==0xb8a00800)size=4;                         /* ldrsw */
+    else return 0;
+    if((size==4)!=(shift==0) || (size>1 && !(load&0x1000)))return 0;
+    unsigned t=load>>5&31,index=load>>16&31;
+    uint64_t base=0,table=0;size_t entries=0;
+    for(size_t k=j-2;k-->0 && j-k<=12;) {
+        uint32_t w=SW(k);
+        if(!base && (w&0x9f00001f)==(0x10000000|b))
+            base=seg->vmaddr+k*4+(uint64_t)sx(((w>>5&0x7ffff)<<2)|(w>>29&3),21);
+        if(!table && k && (w&0xffc003ff)==(0x91000000|t<<5|t) && (SW(k-1)&0x9f00001f)==(0x90000000|t)) {
+            uint32_t a=SW(k-1);
+            table=((seg->vmaddr+(k-1)*4)&~4095ULL)+(uint64_t)(sx(((a>>5&0x7ffff)<<2)|(a>>29&3),21)*4096)+(w>>10&4095);
+        }
+        /* cmp wI,#last with b.hi after it.  The index may be copied in between
+         * ("mov wJ,wI"), so accept the copy's source as well. */
+        if((w&0x7fe0ffe0)==0x2a0003e0 && (w&31)==index)index=w>>16&31;
+        if((w&0x7fc0001f)==0x7100001f && (w>>5&31)==index && (SW(k+1)&0xff00001f)==0x54000008){entries=(w>>10&4095)+1ULL;break;}
+    }
+    if(!base || !table || !entries || entries>SWITCH_CASES)return 0;
+    int64_t f=vm_to_fileoff(src,table);
+    if(f<0 || src->len-(uint64_t)f<entries*size)return 0;
+    for(size_t e=0;e<entries;e++) {
+        const uint8_t *q=src->data+f+e*size;
+        int64_t v=size==1?q[0]:size==2?(q[0]|q[1]<<8):(int64_t)(int32_t)u32(q);
+        uint64_t to=base+(uint64_t)(size==4?v:v*4);
+        if(to<seg->vmaddr || (to&3) || (to-seg->vmaddr)/4>=count)return 0;
+        cases[e]=(to-seg->vmaddr)/4;
+    }
+    return (unsigned)entries;
+    #undef SW
+}
 static unsigned relocate_pages(uint8_t *out,struct kernel *src,struct kernel *dst,
         struct kext_info *ki,struct placement *pl,struct seg_info *seg,uint8_t *relocated) {
     int64_t sf=vm_to_fileoff(src,seg->vmaddr);
@@ -92,8 +141,16 @@ static unsigned relocate_pages(uint8_t *out,struct kernel *src,struct kernel *ds
                         size_t index=(target_addr-seg->vmaddr)/4;
                         if(!seen[index]){seen[index]=1;queue[tail++]=index;}
                     } else if(rd<=8){page_only=true;}
-                } else if (rd<=8) {
-                    page_only=true;
+                } else {
+                    size_t cases[SWITCH_CASES];
+                    unsigned n=switch_cases(src,seg,insn_bytes,count,j,cases);
+                    for(unsigned c=0;c<n;c++)if(!seen[cases[c]]){seen[cases[c]]=1;queue[tail++]=cases[c];}
+                    /* A computed address (add xB,..; br xB) is a switch, any
+                     * other one a tail call. */
+                    if(!n && j && (INSN_WORD(j-1)&0x7f00001f)==(0x0b000000|(word>>5&31))) {
+                        fprintf(stderr,"Unsupported switch at %llx in %s\n",(unsigned long long)pc,ki->bundle_id);exit(1);
+                    }
+                    if(!n && rd<=8)page_only=true;
                 }
                 /* B unconditional (0x14) without a direct target means BR, which
                  * is always unconditional too. B.cond falls through to the

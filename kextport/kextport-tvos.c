@@ -249,6 +249,7 @@ static void protect_slide_slots(struct kernel *, const struct seg_info *, uint8_
 static bool expose_retired_text = false;
 static bool audio_enabled;
 static bool camera_enabled;
+static bool biometric_enabled;
 static int find_gaps(struct kernel *k, const char *segname, uint64_t min_size,
                      struct gap *gaps, int max_gaps)
 {
@@ -597,7 +598,8 @@ static void protect_slide_slots(struct kernel *k,const struct seg_info *s,uint8_
 
 #define MAX_RO_PAGES 512
 #define MAX_RO_GROUPS 256
-struct ro_page { uint64_t source, lo, hi, vm, fo; unsigned group; bool assigned, primary; };
+/* room: free bytes kept after hi, for a vtable that must grow. */
+struct ro_page { uint64_t source, lo, hi, vm, fo; unsigned group, room; bool assigned, primary; };
 struct ro_group { uint64_t vm,fo,size; };
 #define MAX_RX_CHUNKS 256
 /* An __TEXT_EXEC donor slice placed into an output RX gap. A single-gap
@@ -883,6 +885,16 @@ static uint64_t placed_base(const char *name, const struct placement *p) {
     return 0;
 }
 
+static char **pass_argv; /* this pass's own arguments, for repeating it */
+/* Receiver change to IOAudio2Device (see kextport_audioshift.h); by is 0 when
+ * there is none, or none is known yet. */
+#define AUDIOSHIFT_ENV "KEXTPORT_AUDIO_SHIFT"
+#define AUDIOSHIFT_TABLES 16u /* most classes that derive from it */
+#define AUDIOSHIFT_BY      8u /* most methods inserted */
+struct audio_shift { uint64_t src,dst; unsigned first,by,slots; };
+static struct audio_shift audio_shift;
+struct audio_table { uint64_t vm; unsigned slots; };
+static unsigned audio_shift_tables(struct kernel *src,uint64_t lo,uint64_t hi,struct audio_table *t);
 #include "kextport_ro.h"
 
 /* Cross-build private bindings: compare unique instruction windows in the
@@ -996,12 +1008,17 @@ static void init_private(struct kernel *src,struct kernel *dst) {
         "com.apple.driver.AppleFirmwareUpdateKext"};
     const char *camera_extra[]={"com.apple.iokit.IOSurface",
         "com.apple.iokit.IOReportFamily", "com.apple.kec.corecrypto"};
+    const char *biometric_extra[]={"com.apple.driver.AppleSEPManager",
+        "com.apple.driver.IOSlaveProcessor","com.apple.iokit.IOHIDFamily",
+        "com.apple.iokit.IOReportFamily","com.apple.iokit.CoreAnalyticsFamily",
+        "com.apple.driver.AppleSMC"};
     const char *names[32];unsigned nn=0;
     for(unsigned i=0;i<sizeof(base_names)/sizeof(base_names[0]);i++)names[nn++]=base_names[i];
     if(oscar_enabled)for(unsigned i=0;i<sizeof(oscar_extra)/sizeof(oscar_extra[0]);i++)names[nn++]=oscar_extra[i];
     if(usb_enabled)for(unsigned i=0;i<sizeof(usb_extra)/sizeof(usb_extra[0]);i++)names[nn++]=usb_extra[i];
     if(sandbox_enabled)for(unsigned i=0;i<sizeof(sandbox_extra)/sizeof(sandbox_extra[0]);i++)names[nn++]=sandbox_extra[i];
     if(audio_enabled)for(unsigned i=0;i<sizeof(audio_extra)/sizeof(audio_extra[0]);i++)names[nn++]=audio_extra[i];
+    if(biometric_enabled)for(unsigned i=0;i<sizeof(biometric_extra)/sizeof(biometric_extra[0]);i++)names[nn++]=biometric_extra[i];
     if(camera_enabled)for(unsigned i=0;i<sizeof(camera_extra)/sizeof(camera_extra[0]);i++)names[nn++]=camera_extra[i];
     unsigned out=0;
     for(unsigned dep=0;dep<nn;dep++) {
@@ -1030,7 +1047,7 @@ static void init_private(struct kernel *src,struct kernel *dst) {
      * (which never appear in LINKEDIT exports) can still be resolved. The
      * sandbox replacement needs this too — sandbox makes many static calls
      * into private kernel helpers (vnode lookups, MAC framework glue). */
-    if((oscar_enabled || usb_enabled || audio_enabled || camera_enabled || sandbox_enabled) && out<32) {
+    if((oscar_enabled || usb_enabled || audio_enabled || camera_enabled || biometric_enabled || sandbox_enabled) && out<32) {
     struct dependency *mdep=&dependencies[out];memset(mdep,0,sizeof(*mdep));
     struct kernel *ks[]={src,dst};bool mok=true;
     for(int k=0;k<2 && mok;k++) {
@@ -1170,7 +1187,7 @@ static uint64_t named_symbol(struct kernel *src,struct kernel *dst,uint64_t valu
     return result;
 }
 /* Base vtables that are longer in the receiver (see kextport_hidshift.h). */
-struct vtable_growth { uint64_t src,dst; unsigned first,slots; bool shifted; };
+struct vtable_growth { uint64_t src,dst; unsigned first,slots,by; bool shifted; };
 static struct vtable_growth vtable_growth[16];
 static unsigned nvtable_growth;
 
@@ -1182,10 +1199,12 @@ static void check_vtable(struct kernel *src,struct kernel *dst,uint64_t a,uint64
     int64_t af=vm_to_fileoff(src,a),bf=vm_to_fileoff(dst,b);
     if(af<0 || bf<0 || src->len-(uint64_t)af<16 || dst->len-(uint64_t)bf<16 ||
        u64(src->data+af) || u64(src->data+af+8) || u64(dst->data+bf) || u64(dst->data+bf+8)) { fprintf(stderr,"tvos.c:%d\n",__LINE__); exit(1); }
-    unsigned named=0,private=0,changed=0,first=0,nshift=0;
+    unsigned named=0,private=0,changed=0,first=0,by=0,nshift=0;
     for(unsigned j=2;j<512;j++) {
-        if(src->len-(uint64_t)af<(j+1ULL)*8 || dst->len-(uint64_t)bf<(j+1ULL)*8) { fprintf(stderr,"tvos.c:%d\n",__LINE__); exit(1); }
-        uint64_t x=u64(src->data+af+j*8),y=u64(dst->data+bf+j*8);
+        /* Methods known to have moved are compared at their new index. */
+        unsigned d=audio_shift.by && a==audio_shift.src && j-2>=audio_shift.first?j+audio_shift.by:j;
+        if(src->len-(uint64_t)af<(j+1ULL)*8 || dst->len-(uint64_t)bf<(d+1ULL)*8) { fprintf(stderr,"tvos.c:%d\n",__LINE__); exit(1); }
+        uint64_t x=u64(src->data+af+j*8),y=u64(dst->data+bf+d*8);
         if(!x || !y) {
             if(x!=y) {
                 /* Vtable lengths differ (methods added/removed across OS versions).
@@ -1195,11 +1214,15 @@ static void check_vtable(struct kernel *src,struct kernel *dst,uint64_t a,uint64
                         j*8,(unsigned long long)x,(unsigned long long)y,named,private,changed);
                 bool known=false;
                 for(unsigned i=0;i<nvtable_growth;i++)if(vtable_growth[i].src==a)known=true;
-                if(!x && !known && nvtable_growth<16)
-                    /* "shifted": one slot was inserted at first, and every later
-                     * donor slot was found exactly one slot further on. */
+                if(!x && !known && nvtable_growth<16) {
+                    /* "shifted": "by" slots were inserted at first (17.4 has two),
+                     * and every later donor slot was found exactly that much
+                     * further on, up to the end of the receiver's table. */
+                    unsigned more=0;
+                    while((j+more+1ULL)*8<=dst->len-(uint64_t)bf && u64(dst->data+bf+(j+more)*8))more++;
                     vtable_growth[nvtable_growth++]=(struct vtable_growth){
-                        a,b,first-2,j-2,first && nshift==j-first && !u64(dst->data+bf+(j+1)*8)};
+                        a,b,first-2,j-2,by,first && nshift==j-first && more==by};
+                }
             }
             printf("  Base ABI: %u slots, %u named, %u private matches, %u changed private implementations\n",j-2,named,private,changed);
             return;
@@ -1218,7 +1241,7 @@ static void check_vtable(struct kernel *src,struct kernel *dst,uint64_t a,uint64
              * destination table must retain that identity, not be replaced
              * by the unrelated method now occupying its former index. */
             bool shifted=false; unsigned to=0;
-            if (oscar_enabled || audio_enabled || camera_enabled) {
+            if (oscar_enabled || audio_enabled || camera_enabled || biometric_enabled) {
                 for(unsigned k=2;k<512 && (k+1ULL)*8<=dst->len-(uint64_t)bf;k++) {
                     uint64_t v=u64(dst->data+bf+k*8);
                     if (!v) break;
@@ -1226,8 +1249,8 @@ static void check_vtable(struct kernel *src,struct kernel *dst,uint64_t a,uint64
                 }
             }
             if (shifted) {
-                if(!first)first=j;
-                if(to==j+1)nshift++;
+                if(!first){first=j;by=to>j?to-j:0;}
+                if(by && to==j+by)nshift++;
                 printf("  Base ABI: method identity retained across shifted slot +%x\n",j*8);
                 continue;
             }
@@ -1253,8 +1276,53 @@ static void check_vtable(struct kernel *src,struct kernel *dst,uint64_t a,uint64
     fprintf(stderr,"Unterminated base vtable\n");exit(1);
 }
 
+/* Private metaclasses are registered with their class name:
+ *   x0=metaclass, x1=name, x2=superclass, w3=instance size; bl OSMetaClass().
+ * Returns the metaclass an image registers under name, or, with name NULL,
+ * sets *found to the name it registers value under. Zero unless unique. */
+static uint64_t metaclass_scan(struct kernel *k,struct code_image *c,const char *name,
+                               uint64_t value,const char **found) {
+    uint64_t result=0;const char *seen=NULL;
+    for(size_t j=0;j+6<c->count;j++) {
+        if(!pagepair(c->raw[j],c->raw[j+1]) || (c->raw[j+1]&31)!=0 ||
+           !pagepair(c->raw[j+2],c->raw[j+3]) || (c->raw[j+3]&31)!=1)continue;
+        bool call=false,size=false;
+        for(size_t t=j+4;t<c->count && t<j+9 && !call;t++) {
+            if((c->raw[t]&0xffe0001f)==0x52800003)size=true;
+            call=(c->raw[t]&0xfc000000)==0x94000000;
+        }
+        if(!call || !size)continue;
+        uint64_t meta=pair_target(c,j);
+        int64_t fo=vm_to_fileoff(k,pair_target(c,j+2));
+        if(fo<0 || !memchr(k->data+fo,0,k->len-(uint64_t)fo))continue;
+        const char *text=(const char *)k->data+fo;
+        if(!*text)continue;
+        if(name) {
+            if(strcmp(text,name))continue;
+            if(result && result!=meta)return 0;
+            result=meta;
+        } else if(meta==value) {
+            if(seen && strcmp(seen,text))return 0;
+            seen=text;result=meta;
+        }
+    }
+    if(found)*found=seen;
+    return result;
+}
+/* The class name outranks references matched by code shape, which can pick a
+ * sibling class when a release rearranges a family (17.2 IOAccessoryManager).
+ * Consulted only when those references disagree. */
+static uint64_t metaclass_by_name(struct kernel *src,struct kernel *dst,struct dependency *dep,uint64_t value) {
+    const char *name=NULL;
+    if(!dep || !metaclass_scan(src,&dep->code[0],NULL,value,&name) || !name)return 0;
+    uint64_t target=metaclass_scan(dst,&dep->code[1],name,0,NULL);
+    if(target)printf("  Private class %s: %llx -> %llx\n",name,(unsigned long long)value,(unsigned long long)target);
+    return target;
+}
+
 static bool camera_reference_owns(uint64_t);
 static uint64_t camera_reference_binding(uint64_t);
+static uint64_t biometric_reference_binding(uint64_t);
 static uint64_t resolve_private(struct kernel *src,struct kernel *dst,uint64_t value,unsigned depth) {
     for(unsigned i=0;i<nbindings;i++)if(bindings[i].src==value)return bindings[i].dst;
     if(depth>3)return 0;
@@ -1268,6 +1336,7 @@ static uint64_t resolve_private(struct kernel *src,struct kernel *dst,uint64_t v
         return mapped;
     }
     uint64_t result=named_symbol(src,dst,value);
+    if(!result && biometric_enabled)result=biometric_reference_binding(value);
     if(!result)result=match_code(value);
     struct dependency *dep=dependency_for(value);
     struct code_image *ac=dep?dep->code:NULL;
@@ -1296,8 +1365,13 @@ static uint64_t resolve_private(struct kernel *src,struct kernel *dst,uint64_t v
         if(nseen) {
             result=seen[best].target;
             unsigned against=total-seen[best].votes;
-            if(against && (seen[best].votes<16 || seen[best].votes<against*16))
-                for(unsigned c=0;c<nseen;c++)agree(&result,seen[c].target);
+            if(against && (seen[best].votes<16 || seen[best].votes<against*16)) {
+                uint64_t named=metaclass_by_name(src,dst,dep,value);unsigned c=0;
+                while(c<nseen && seen[c].target!=named)c++;
+                if(named && c<nseen) {
+                    result=named;against=total-seen[c].votes;best=c;
+                } else for(c=0;c<nseen;c++)agree(&result,seen[c].target);
+            }
             if(against)printf("  Private data %llx: %u references agree on %llx, %u differ\n",
                 (unsigned long long)value,seen[best].votes,(unsigned long long)result,against);
         }
@@ -1306,7 +1380,7 @@ static uint64_t resolve_private(struct kernel *src,struct kernel *dst,uint64_t v
         if(!result && fo>=0 && src->len-(uint64_t)fo>=32) {
             uint64_t first=u64(src->data+fo),second=u64(src->data+fo+8);
             uint64_t base=named_symbol(src,dst,second);
-            if(!base && (audio_enabled || camera_enabled) && second)base=resolve_private(src,dst,second,depth+1);
+            if(!base && (audio_enabled || camera_enabled || biometric_enabled) && second)base=resolve_private(src,dst,second,depth+1);
             if(first && base && !u64(src->data+fo+16) && !u64(src->data+fo+24)) {
                 uint64_t meta=resolve_private(src,dst,first,depth+1);
                 if(meta)for(int j=0;j<ap[1].nseg;j++) {
@@ -1335,7 +1409,7 @@ static uint64_t resolve_private(struct kernel *src,struct kernel *dst,uint64_t v
                 check_vtable(src,dst,value,result);
             else if(u64(src->data+sf) && !u64(src->data+sf+16) && !u64(src->data+sf+24) &&
                     (named_symbol(src,dst,u64(src->data+sf+8)) ||
-                     ((audio_enabled || camera_enabled) && resolve_private(src,dst,u64(src->data+sf+8),depth+1))))
+                     ((audio_enabled || camera_enabled || biometric_enabled) && resolve_private(src,dst,u64(src->data+sf+8),depth+1))))
                 check_vtable(src,dst,value+16,result+16);
         }
     }
@@ -1344,7 +1418,7 @@ static uint64_t resolve_private(struct kernel *src,struct kernel *dst,uint64_t v
      * through its code xrefs, then use the existing named-slot ABI audit.
      * This retains the table evidence instead of weakening instruction masks
      * to guess across compiler register/frame changes. */
-    if (!result && !in_data && ac && (oscar_enabled || audio_enabled || camera_enabled) && depth < 3) {
+    if (!result && !in_data && ac && (oscar_enabled || audio_enabled || camera_enabled || biometric_enabled) && depth < 3) {
         for (int j=0;j<ap[0].nseg && !result;j++) {
             struct seg_info *seg=&ap[0].segs[j];
             if (strcmp(seg->name,"__DATA_CONST")) continue;
@@ -1813,15 +1887,24 @@ static int reclaim_to_temp(const char *source, char *out_path, size_t cap) {
 
 #include "kextport_oscarbase.h"
 #include "kextport_camera.h"
+#include "kextport_biometric.h"
+#include "kextport_aksproto.h"
+#include "kextport_catacombproto.h"
+#include "kextport_aksclass.h"
+#include "kextport_akspasscode.h"
 #include "kextport_sandboxroom.h"
+#include "kextport_audioshift.h"
+#include "kextport_accessory.h"
 
 /* ---- main ---- */
 
 /* Combined-donor dispatcher. Argv layout:
- *   kextport-tvos <tvos> <mini4_15> <ipad5_16> <output> [--sandbox]
+ *   kextport-tvos <tvos> <mini4_15> <ipad5_16> <output> [--biometric] [--map path]
  * Runs four passes: mini4 HDQ/Oscar, iPad5 USB (+ optional Sandbox),
  * mini4 embedded audio/codec/amps, then mini4 camera. Camera reuses the
  * storage reserved by the preceding expansion passes.
+ * --biometric adds a fifth pass with the mini4 Touch ID drivers and makes the
+ * audio pass reserve room for it. Without the flag nothing changes.
  * Scratch intermediates are removed on success or failure. Each pass is a self-invocation of argv[0], so the single-donor
  * code path is used unchanged. */
 static int run_combined(int argc, char **argv) {
@@ -1829,7 +1912,7 @@ static int run_combined(int argc, char **argv) {
     const char *d21_donor = argv[2];
     const char *d22_donor = argv[3];
     const char *out_path  = argv[4];
-    bool sandbox=false;
+    bool sandbox=false, biometric=false;
     const char *final_map=NULL;
     for (int i=5; i<argc; i++) {
         if (!strcmp(argv[i],"--oscar")) continue; /* Legacy option; now the default. */
@@ -1837,6 +1920,7 @@ static int run_combined(int argc, char **argv) {
             fprintf(stderr,"--sandbox is disabled in this build: native Sandbox.kext replacement has never been validated on hardware. Re-enable in source if you want to experiment.\n");
             return 1;
         }
+        else if (!strcmp(argv[i],"--biometric")) biometric=true;
         else if (!strcmp(argv[i],"--map") && !final_map && i+1<argc)final_map=argv[++i];
         else { fprintf(stderr,"Unknown combined-mode option: %s\n", argv[i]); return 1; }
     }
@@ -1874,36 +1958,42 @@ static int run_combined(int argc, char **argv) {
     pass2[n2++] = NULL;
 
     const char *pass3[]={argv[0],tmp2_path,d21_donor,tmp3_path,"--audio",NULL};
-    const char *pass4[10]={argv[0],tmp3_path,d21_donor,out_path,"--camera","--reference",d22_donor,NULL,NULL,NULL};
-    if(final_map){pass4[7]="--map";pass4[8]=final_map;}
+    /* Touch ID is the optional last pass; without it camera writes the output. */
+    char tmp4_path[PATH_MAX+16];
+    snprintf(tmp4_path,sizeof(tmp4_path),"%s-camera",tmp3_path);
+    const char *pass4[10]={argv[0],tmp3_path,d21_donor,biometric?tmp4_path:out_path,"--camera","--reference",d22_donor,NULL,NULL,NULL};
+    const char *pass5[10]={argv[0],tmp4_path,d21_donor,out_path,"--biometric","--reference",d22_donor,NULL,NULL,NULL};
+    const int npasses=biometric?5:4;
+    if(final_map){const char **last=biometric?pass5:pass4;last[7]="--map";last[8]=final_map;}
     uint64_t room=0;
-    unsetenv(SANDBOX_ROOM_ENV);
-    for (int pass=0; pass<4; pass++) {
-        const char **pv = pass==0 ? pass1 : pass==1 ? pass2 : pass==2 ? pass3 : pass4;
-        printf("\n=== Pass %d/%d: %s donor ===\n", pass+1, 4,
-               pass==0 ? "mini4/D21 (HDQ + Oscar)" : pass==1 ? "iPad5thgen/D22 (USB)" : pass==2 ? "mini4/D21 (codec + amps + embedded audio)" : "mini4/D21 (AppleH6CameraInterface)");
+    unsetenv(SANDBOX_ROOM_ENV);unsetenv(HIDSHIFT_ROOM_ENV);unsetenv(AUDIOSHIFT_ENV);
+    if (biometric ? setenv(BIOMETRIC_ROOM_ENV,"1",1) : unsetenv(BIOMETRIC_ROOM_ENV)) { perror("setenv"); return 1; }
+    for (int pass=0; pass<npasses; pass++) {
+        const char **pv = pass==0 ? pass1 : pass==1 ? pass2 : pass==2 ? pass3 : pass==3 ? pass4 : pass5;
+        printf("\n=== Pass %d/%d: %s donor ===\n", pass+1, npasses,
+               pass==0 ? "mini4/D21 (HDQ + Oscar)" : pass==1 ? "iPad5thgen/D22 (USB)" : pass==2 ? "mini4/D21 (codec + amps + embedded audio)" : pass==3 ? "mini4/D21 (AppleH6CameraInterface)" : "mini4/D21 (Touch ID)");
         fflush(stdout);
         pid_t pid = fork();
-        if (pid < 0) { perror("fork"); unlink(tmp_path); unlink(tmp2_path); unlink(tmp3_path); return 1; }
+        if (pid < 0) { perror("fork"); unlink(tmp_path); unlink(tmp2_path); unlink(tmp3_path); unlink(tmp4_path); return 1; }
         if (pid == 0) {
             execv(argv[0], (char *const *)pv);
             perror("execv"); _exit(127);
         }
         int status=0;
-        if (waitpid(pid,&status,0) < 0) { perror("waitpid"); unlink(tmp_path); unlink(tmp2_path); unlink(tmp3_path); return 1; }
+        if (waitpid(pid,&status,0) < 0) { perror("waitpid"); unlink(tmp_path); unlink(tmp2_path); unlink(tmp3_path); unlink(tmp4_path); return 1; }
         if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             fprintf(stderr,"Pass %d failed (status %d)\n", pass+1, status);
-            unlink(tmp_path); unlink(tmp2_path); unlink(tmp3_path); return 1;
+            unlink(tmp_path); unlink(tmp2_path); unlink(tmp3_path); unlink(tmp4_path); return 1;
         }
-        uint64_t more = pass==3 ? sandbox_room_check(out_path,d22_donor) : 0;
+        uint64_t more = pass==npasses-1 ? sandbox_room_check(out_path,d22_donor) : 0;
         if (more && !room) {
             /* Repeat the audio pass, the last one that can expand the kernel. */
             char value[32]; room=more;
             snprintf(value,sizeof(value),"0x%llx",(unsigned long long)room);
-            printf("\nSandbox profiles will not fit: repeating passes 3 and 4 with %llu KiB more __PRELINK_TEXT\n",
-                   (unsigned long long)(room>>10));
+            printf("\nSandbox profiles will not fit: repeating passes 3 to %d with %llu KiB more __PRELINK_TEXT\n",
+                   npasses,(unsigned long long)(room>>10));
             if (setenv(SANDBOX_ROOM_ENV,value,1)) { perror("setenv"); return 1; }
-            unlink(tmp3_path); unlink(out_path);
+            unlink(tmp3_path); unlink(tmp4_path); unlink(out_path);
             if (final_map) unlink(final_map);
             pass=1;
         } else if (more) fprintf(stderr,"warning: still %llu KiB short of space for the sandbox profiles\n",(unsigned long long)(more>>10));
@@ -1911,6 +2001,7 @@ static int run_combined(int argc, char **argv) {
     unlink(tmp_path);
     unlink(tmp2_path);
     unlink(tmp3_path);
+    unlink(tmp4_path);
     printf("\nCombined graft written to %s\n", out_path);
     return 0;
 }
@@ -2028,14 +2119,17 @@ int main(int argc, char **argv) {
         if (!reserved) return run_combined(argc, argv);
     }
 
+    pass_argv=argv;
+    audio_shift_load();
     const char *binding_path=NULL,*map_path=NULL,*reference_path=NULL;
     bool reclaim_only=false;
-    bool oscar=false, usb=false, sandbox=false, audio=false, camera=false;
+    bool oscar=false, usb=false, sandbox=false, audio=false, camera=false, biometric=false;
     if(argc>=4) {
         for(int i=4;i<argc;) {
             if(!strcmp(argv[i],"--reclaim-only") && !reclaim_only){reclaim_only=true;i+=1;continue;}
             if(!strcmp(argv[i],"--oscar") && !oscar){oscar=true;i+=1;continue;}
             if(!strcmp(argv[i],"--camera") && !camera){camera=true;i+=1;continue;}
+            if(!strcmp(argv[i],"--biometric") && !biometric){biometric=true;i+=1;continue;}
             if(!strcmp(argv[i],"--audio") && !audio){audio=true;i+=1;continue;}
             if(!strcmp(argv[i],"--usb") && !usb){usb=true;i+=1;continue;}
             if(!strcmp(argv[i],"--sandbox")){
@@ -2054,13 +2148,17 @@ int main(int argc, char **argv) {
     bool pointer_audit = argc == 4 && !strcmp(argv[3],"--audit-pointers");
     bool audit = argc == 4 && (!strcmp(argv[3], "--audit") || pointer_audit);
     if (argc != 4) {
-        fprintf(stderr, "Usage: %s <dst_kernel> <src_kernel> <output|--plan|--audit|--audit-pointers> [--reclaim-only] [--oscar] [--audio] [--camera] [--usb] [--sandbox] [--bindings path] [--reference kernel] [--map path]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <dst_kernel> <src_kernel> <output|--plan|--audit|--audit-pointers> [--reclaim-only] [--oscar] [--audio] [--camera] [--biometric] [--usb] [--sandbox] [--bindings path] [--reference kernel] [--map path]\n", argv[0]);
         return 1;
     }
-    if(reference_path && !camera){fprintf(stderr,"--reference is only supported with --camera\n");return 1;}
+    if(reference_path && !camera && !biometric){fprintf(stderr,"--reference is only supported with --camera or --biometric\n");return 1;}
+    if(biometric && !reference_path){fprintf(stderr,"--biometric requires --reference <iPadOS donor kernel>\n");return 1;}
     if(camera && !reference_path){fprintf(stderr,"--camera requires --reference <iPadOS donor kernel>\n");return 1;}
     if(camera && (audio || oscar || usb || sandbox || reclaim_only)) {
         fprintf(stderr,"--camera is a separate mini4 camera-only pass after audio\n");return 1;
+    }
+    if(biometric && (camera || audio || oscar || usb || sandbox || reclaim_only)) {
+        fprintf(stderr,"--biometric is a separate mini4 Touch ID pass after camera\n");return 1;
     }
     if (audio && (oscar || usb || sandbox || reclaim_only)) {
         fprintf(stderr,"--audio is a separate mini4 audio-only pass\n"); return 1;
@@ -2079,8 +2177,9 @@ int main(int argc, char **argv) {
     /* Default both mini 4 grafts together. --oscar remains accepted for older
      * command lines; D22-only invocations must never source Oscar from iPad5. */
     bool d22_flow = usb || sandbox;
-    oscar = !d22_flow && !audio && !camera;
+    oscar = !d22_flow && !audio && !camera && !biometric;
     camera_enabled = camera;
+    biometric_enabled = biometric;
     audio_enabled = audio;
     oscar_enabled = oscar;
     usb_enabled = usb;
@@ -2088,14 +2187,16 @@ int main(int argc, char **argv) {
     /* Exposing retired __TEXT bodies as RO pool recycles space from the six
      * reclaimed bundles. Needed for any D22 graft because the natural pool
      * is too small without it. */
-    expose_retired_text = (usb || sandbox || audio || camera);
+    expose_retired_text = (usb || sandbox || audio || camera || biometric);
     /* Kext count:
      *   mini4/D21 flow: HDQ and Oscar by default.
      *   iPad5thgen/D22 flow: no HDQ (donor lacks T7000 HDQ). USB adds 5 kexts
      *   (Mike, IDAMInterface, EthernetDevice, Audio, DeviceAudioController);
      *   Sandbox adds 1. HDQ stays off when --usb or --sandbox is in play. */
     int kext_count;
-    if(camera) {
+    if(biometric) {
+        kext_count = BIOMETRIC_COUNT;
+    } else if(camera) {
         kext_count = 1;
     } else if (audio) {
         kext_count = 8;
@@ -2200,7 +2301,9 @@ int main(int argc, char **argv) {
     if (audio && !audit) {
         printf("kc_expand: reserving mini4 embedded-audio storage before placement\n");
         const char *room=getenv(SANDBOX_ROOM_ENV); /* set by run_combined */
-        kc_expand(&dst,0x80000,0x40000+(room?strtoull(room,NULL,0):0),0x10000,0x10000);
+        uint64_t bio[4]={0};
+        if(getenv(BIOMETRIC_ROOM_ENV))biometric_room(&src,bio); /* for pass 5 */
+        kc_expand(&dst,0x80000+bio[0],0x40000+(room?strtoull(room,NULL,0):0)+bio[1],0x10000+bio[2],0x10000+bio[3]);
     }
 
     /* Camera reuses the preceding audio pass's remaining capacity. Do not
@@ -2223,7 +2326,7 @@ int main(int argc, char **argv) {
     if (!existing) {
         fprintf(stderr,"Destination missing metadata\n"); return 1;
     }
-    if (!d22_flow && !audio && !camera && strstr(existing,"com.apple.driver.AppleHDQGasGaugeControl</string>")) {
+    if (!d22_flow && !audio && !camera && !biometric && strstr(existing,"com.apple.driver.AppleHDQGasGaugeControl</string>")) {
         fprintf(stderr,"Destination already contains AppleHDQGasGaugeControl\n"); return 1;
     }
     /* Find source plist */
@@ -2250,6 +2353,12 @@ int main(int argc, char **argv) {
         if(!entry){fprintf(stderr,"--camera requires the completed audio graft as receiver\n");return 1;}
         free(entry);
         kexts[ki_i++]=(struct kext_entry){bid,"AppleH6CameraInterface",{0}};
+    } else if(biometric) {
+        for(unsigned i=0;i<BIOMETRIC_COUNT;i++) {
+            char *entry=extract_kext_dict(existing,biometric_ids[i]);
+            if(entry){free(entry);fprintf(stderr,"Destination already contains %s\n",biometric_ids[i]);return 1;}
+            kexts[ki_i++]=(struct kext_entry){biometric_ids[i],strrchr(biometric_ids[i],'.')+1,{0}};
+        }
     } else if (audio) {
         const char *audio_ids[]={
             "com.apple.driver.AppleEmbeddedAudioLibs",
@@ -2366,8 +2475,8 @@ int main(int argc, char **argv) {
     /* Lower minimum for __DATA_CONST/__PLK_DATA_CONST scavenging on the d22
      * flow — bigger kext batches (5 USB kexts, Sandbox) exhaust the 256-byte
      * floor pool, but many small fragments (16-byte aligned) remain usable. */
-    unsigned dc_min = (d22_flow || audio || camera) ? 0x08 : 0x100;
-    unsigned pdc_min = (d22_flow || audio || camera) ? 0x08 : 0x40;
+    unsigned dc_min = (d22_flow || audio || camera || biometric) ? 0x08 : 0x100;
+    unsigned pdc_min = (d22_flow || audio || camera || biometric) ? 0x08 : 0x40;
     int nkconst=find_gaps(&dst,"__DATA_CONST",dc_min,kernel_const,MAX_GAPS);
     int n_te = find_gaps(&dst, "__PLK_TEXT_EXEC", 0x100, te_gaps, MAX_GAPS);
     int n_pt = find_gaps(&dst, "__PRELINK_TEXT", 0x40, pt_gaps, MAX_GAPS);
@@ -2380,6 +2489,7 @@ int main(int argc, char **argv) {
     if(binding_path)load_bindings(binding_path,&src,&dst);
     init_private(&src,&dst);
     if(camera)init_camera_reference(reference_path,&src,&dst);
+    if(biometric)init_biometric_reference(reference_path,&src,&dst);
     int64_t arm_delta = 0;
 
     /* Parse KASLR tables */
@@ -2456,7 +2566,7 @@ int main(int argc, char **argv) {
     }
     /* Audio/camera extra RO mappings add segment/section commands after RO
      * planning. Reserve a bounded header budget, and enforce it below. */
-    if((audio || camera) && header_bytes_bound<0x10000)header_bytes_bound=0x10000;
+    if((audio || camera || biometric) && header_bytes_bound<0x10000)header_bytes_bound=0x10000;
     uint64_t text_vm_max = chain_end + header_bytes_bound;
     struct gap ro_pool[MAX_GAPS*4];int n_ro=0;
     for(int i=0;i<nkconst;i++)ro_pool[n_ro++]=kernel_const[i];
@@ -2470,12 +2580,12 @@ int main(int argc, char **argv) {
      * build_fragmented_header encodes group fileoff as (vmaddr - text_vm[N]),
      * so a group's vmaddr must be >= the largest kext's text_vm to stay
      * non-negative for every kext. */
-    if (d22_flow || audio || camera || oscar_growth) {
+    if (d22_flow || audio || camera || biometric || oscar_growth) {
         for(int i=0;i<n_pt && !oscar_growth;i++) {
             struct gap g=pt_gaps[i];
             /* Keep header capacity at the front of a newly expanded gap;
              * its remaining tail is safe for every sibling's RO payload. */
-            if((audio || camera) && g.vmaddr<text_vm_max && text_vm_max-g.vmaddr<g.size) {
+            if((audio || camera || biometric) && g.vmaddr<text_vm_max && text_vm_max-g.vmaddr<g.size) {
                 uint64_t skip=(text_vm_max-g.vmaddr+63)&~63ULL;
                 if(skip>=g.size)continue;
                 g.vmaddr+=skip;g.fileoff+=skip;g.size-=skip;
@@ -2488,7 +2598,7 @@ int main(int argc, char **argv) {
          * across 5 kexts) and move the largest into the RO pool. */
         int biggest=-1;uint64_t bsize=0;
         for(int i=0;i<n_pd;i++)if(pd_gaps[i].size>bsize){bsize=pd_gaps[i].size;biggest=i;}
-        if(!audio && !camera && biggest>=0 && bsize>=0x1000) {
+        if(!audio && !camera && !biometric && biggest>=0 && bsize>=0x1000) {
             /* Leave this gap's front for writable __DATA when needed. */
             uint64_t keep=oscar_growth?oscar_writable:0;
             if(usb) {
@@ -2622,7 +2732,7 @@ int main(int argc, char **argv) {
         }
         printf("Using compact donor headers; moving strings into read-only data allocations\n");
     }
-    if((audio || camera) && header_bytes>header_bytes_bound) {
+    if((audio || camera || biometric) && header_bytes>header_bytes_bound) {
         fprintf(stderr,"Mini4 header metadata exceeds reserved budget\n");return 1;
     }
     uint64_t skip=chain_end-header_gap->vmaddr;
@@ -2849,7 +2959,7 @@ int main(int argc, char **argv) {
                 .donor_off=0,.size=texec_size,
                 .out_vm=g->vmaddr,.out_fo=g->fileoff,
             };
-            if(audio || camera) {
+            if(audio || camera || biometric) {
                 uint64_t take=(texec_size+63)&~63ULL;
                 if(take>g->size)take=g->size;
                 g->vmaddr+=take;g->fileoff+=take;g->size-=take;
@@ -2865,7 +2975,7 @@ int main(int argc, char **argv) {
         if (!g) { fprintf(stderr, "No gap for %s __DATA\n", kexts[i].short_name); return 1; }
         pl->data_vm = g->vmaddr;
         pl->data_fo = g->fileoff;
-        if(audio || camera) {
+        if(audio || camera || biometric) {
             uint64_t take=(data_size+63)&~63ULL;
             if(take>g->size)take=g->size;
             g->vmaddr+=take;g->fileoff+=take;g->size-=take;
@@ -2895,7 +3005,7 @@ int main(int argc, char **argv) {
 
     /* Discover Oscar's base-table bindings before any emitted pointer can
      * depend on a provisional instruction-window match. */
-    if ((oscar || audio || camera) && !plan) {
+    if ((oscar || audio || camera || biometric) && !plan) {
         for (int i=0;i<kext_count;i++) {
             struct kext_info *ki=&kexts[i].ki;
             for (uint32_t r=0;r<src_kt.count;r++) {
@@ -3005,10 +3115,12 @@ int main(int argc, char **argv) {
             all_new_kaslr[total_new_kaslr++] = new_offsets[j];
         free(new_offsets);
 
-        if (oscar && !strcmp(kexts[i].short_name,"AppleOscar"))
-            total_new_kaslr += shift_oscar_hid_vtables(out, &src, &dst, ki, pl,
-                                                       dst_kt.prelink_text_base,
-                                                       all_new_kaslr + total_new_kaslr);
+        if (oscar || biometric)
+            for (size_t h = 0; h < sizeof(hidshift_specs)/sizeof(hidshift_specs[0]); h++)
+                if (!strcmp(kexts[i].short_name,hidshift_specs[h].kext))
+                    total_new_kaslr += shift_hid_vtables(&hidshift_specs[h], out, &src, &dst, ki, pl,
+                                                         dst_kt.prelink_text_base,
+                                                         all_new_kaslr + total_new_kaslr);
 
         /* Fix kmod_info */
         int64_t kmod_fo = -1;
@@ -3037,6 +3149,21 @@ int main(int argc, char **argv) {
                    (unsigned long long)pl->text_vm,
                    (unsigned long long)start_ptr,
                    (unsigned long long)stop_ptr);
+        }
+    }
+
+    if(audio && !plan) {
+        audio_shift_check(&src,&dst);
+        if(audio_shift.by) {
+            struct as_kext x[16];
+            for(int i=0;i<kext_count;i++)as_open(&x[i],&src,&kexts[i].ki,&placements[i]);
+            /* 17.0-17.2 have the same mismatch without a known symptom; their
+             * output is left as it was tested. */
+            for(int i=0;i<kext_count;i++)
+                if(!strcmp(kexts[i].short_name,ACCESSORY_KEXT))shift_accessory_calls(out,&src,&dst,&x[i]);
+            total_new_kaslr+=shift_audio_vtables(out,&src,&dst,x,(unsigned)kext_count,te_gaps,n_te,used_te,nused_te,
+                                                 dst_kt.prelink_text_base,all_new_kaslr+total_new_kaslr);
+            for(int i=0;i<kext_count;i++)free(x[i].w);
         }
     }
 
@@ -3224,16 +3351,22 @@ int main(int argc, char **argv) {
 
     printf("Injected %zu bytes of plist entries\n", total_insert);
 
-    if(camera) {
+    if(camera || biometric) {
         metadata_tail_growth+=kc_reserve_prelink_tail(&output_view,KEXTPORT_PRELINK_TAIL_MIN);
         out=output_view.data;dst.len=output_view.len;
+    }
+    if(biometric) { /* after grafting: talk to the 15.x SEP */
+        aks_rewrap_v2(out,dst.len,&src);
+        catacomb_su(out,dst.len);
+        aks_class_cx(out,dst.len);
+        aks_passcode_generation(out,dst.len,&src);
     }
     if(walk_headers(&output_view)!=new_header_end) {
         fprintf(stderr,"Output failed sequential header verification\n");return 1;
     }
     /* Allocation and grafting must not invalidate the refreshed retained
      * corecrypto image. Recheck its final bytes before publishing output. */
-    if (usb || oscar || audio || camera) (void)kcx_fips_validate(&output_view);
+    if (usb || oscar || audio || camera || biometric) (void)kcx_fips_validate(&output_view);
     /* Write output */
     int outfd = open(argv[3], O_WRONLY|O_CREAT|O_EXCL, 0644);
     if (outfd < 0) { perror(argv[3]); return 1; }
