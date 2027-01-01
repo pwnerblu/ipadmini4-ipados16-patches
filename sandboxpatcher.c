@@ -543,16 +543,28 @@ static int pick_profile(kern_t *K, blob_t *list, int n, blob_t *out) {
     return 0;
 }
 
+/* There are two collections: builtin profiles, looked up by name, and
+ * autobox profiles, looked up by executable path. Their order by size is not
+ * fixed (the iPad's 18.0 path collection is the larger one), so tell them apart
+ * by a profile name: only the builtin one has "container", the app sandbox.
+ * Strings in a blob are a 16-bit length, which counts the NUL, then the text. */
+static bool has_named_profiles(kern_t *K, const blob_t *b) {
+    static const uint8_t key[] = "\x0a\0container";  /* with its NUL */
+    const uint8_t *p = vm_ptr(K, b->blob_vm, b->blob_size);
+    return p && memmem(p, b->blob_size, key, sizeof(key));
+}
+
 static int pick_builtin_collection(kern_t *K, blob_t *list, int n, blob_t *out, blob_t *other) {
-    (void)K;
-    int big = -1, sec = -1;
+    int named = -1, sec = -1;
     for (int i = 0; i < n; i++) {
         if (classify(list[i].hdr) != 2) continue;
-        if (big < 0 || list[i].blob_size > list[big].blob_size) { sec = big; big = i; }
-        else if (sec < 0 || list[i].blob_size > list[sec].blob_size) sec = i;
+        if (has_named_profiles(K, &list[i])) {
+            if (named >= 0) { fprintf(stderr, "%s: more than one builtin collection\n", K->path); return -1; }
+            named = i;
+        } else if (sec < 0 || list[i].blob_size > list[sec].blob_size) sec = i;
     }
-    if (big < 0) return -1;
-    *out = list[big];
+    if (named < 0) return -1;
+    *out = list[named];
     if (other) { if (sec >= 0) *other = list[sec]; else memset(other, 0, sizeof(*other)); }
     return 0;
 }
@@ -711,6 +723,14 @@ static int patch_builtin_collection(kern_t *tv, blob_t *tvc, blob_t *tvp, blob_t
  *     add  x2, sp, #err ; mov x0, proc ; mov x1, #0 ; bl assign
  *     mov  xE, x0 ; b <done>
  * Another null assignment goes on to test w0; it is for a mach filter.
+ * tvOS 18 looks a profile up in two places that share one MISS, and clears xP
+ * elsewhere, so MISS is directly before SITE:
+ *     bl   lookup ; cbz x0, MISS        ; twice, same lookup
+ *   MISS:
+ *     mov  wE, #0x16                    ; -> b <no-profile>
+ *     adrp x8, "failed to assign builtin profile"   <-- SITE
+ * <no-profile> is `mov x1,#0 ; b <assign>`, where <assign> is
+ *     add  x2, sp, #err ; mov x0, proc ; bl assign ; mov wE, w0
  */
 
 /* First VM address where NUL-terminated string `s` occurs (any file segment). */
@@ -790,6 +810,37 @@ static int patch_builtin_fallback(kern_t *tv) {
         return 0;
     }
 
+    miss = site - 4;
+    if ((rd32(tv, miss) & 0xffffffe0) == 0x528002c0) {
+        unsigned re = regd(rd32(tv, miss));
+        uint64_t to = 0, lookup = 0; int nto = 0, nmiss = 0; bool same = true;
+        for (int b = 1; b <= 192; b++) {
+            uint64_t pc = miss - 4 * b;
+            uint32_t w = rd32(tv, pc), nx = rd32(tv, pc + 4);
+            if (w == (0xb4000000 | ((uint32_t)b << 5))) {             /* cbz x0, MISS */
+                uint32_t call = rd32(tv, pc - 4);
+                uint64_t fn = pc - 4 + (int64_t)((int32_t)(call << 6) >> 6) * 4;
+                if ((call & 0xfc000000) != 0x94000000 || (nmiss && fn != lookup)) same = false;
+                lookup = fn; nmiss++;
+            }
+            if (!is_movz_x0imm(w) || regd(w) != 1 || !is_b(nx)) continue;
+            uint64_t t = pc + 4 + (int64_t)((int32_t)(nx << 6) >> 6) * 4;
+            if ((rd32(tv, t) & 0xffc003ff) == 0x910003e2 &&
+                (rd32(tv, t + 4) & 0xffe0ffff) == 0xaa0003e0 &&
+                (rd32(tv, t + 8) & 0xfc000000) == 0x94000000 &&
+                rd32(tv, t + 12) == (0xaa0003e0 | re)) { to = pc; nto++; }
+        }
+        if (nmiss < 1 || !same || nto != 1) {
+            fprintf(stderr, "  missing-profile path: %d lookups%s, %d no-profile exits (expected one lookup function and 1 exit)\n",
+                    nmiss, same ? "" : " of different kinds", nto);
+            return -1;
+        }
+        fprintf(stderr, "  miss=%#llx (%d lookups) -> no_profile=%#llx\n",
+                (unsigned long long)miss, nmiss, (unsigned long long)to);
+        wr32(tv, miss, enc_b(miss, to));
+        return 0;
+    }
+
     uint64_t kill;   /* adrp of "failed to allocate sandbox" */
     if (find_str_adrp(tv, "failed to allocate sandbox", &kill) < 0) {
         fprintf(stderr, "  KILL setup not found\n"); return -1;
@@ -858,7 +909,8 @@ static int patch_protobox(kern_t *tv) {
 
     /* 1. Recover the protobox collection global G -> sandbox-global page. */
     uint64_t init_adrp;
-    if (find_str_adrp(tv, "sandbox.protobox.index", &init_adrp) < 0) {
+    if (find_str_adrp(tv, "sandbox.protobox.index", &init_adrp) < 0 &&
+        find_str_adrp(tv, "sandbox.autobox.index", &init_adrp) < 0) {   /* renamed in tvOS 18 */
         fprintf(stderr, "  protobox sysctl init not found\n"); return -1;
     }
     uint64_t G = 0; int seen_strh = 0;
@@ -955,7 +1007,23 @@ static int patch_protobox(kern_t *tv) {
  * lockdownmoded then aborts in libSystem's container setup. With "allow" the
  * platform policy's result stands, and everything the profile decides itself is
  * still enforced. 16.x evaluates this differently and has no such profiles, so
- * nothing matches there. */
+ * nothing matches there.
+ *
+ * tvOS 18 calls the layer autobox. A rule defers to it with bit 44 and brings
+ * its own answer for a missing layer in bit 32 (deny):
+ *
+ *     ldr  x1, [xSB, #8]           ; autobox layer
+ *     cbz  x1, NONE
+ *     ...
+ *   NONE:
+ *     mov  xT, #0x100000000000
+ *     cmp  xB, xT                  ; defer without deny?
+ *     cset w0, ne                  -> mov w0, #0
+ *     mov  wD, #5                  ; deny            -> mov wD, #0 (allow)
+ *     csel wR, wD, wzr, ne
+ *     mov  wP, #0x80000000         ; policy type: autobox
+ *
+ * Both answers then take the allow form, which is what 17.x gets above. */
 
 static int64_t sext(uint32_t v, unsigned bits) {
     return (int64_t)((uint64_t)v << (64 - bits)) >> (64 - bits);
@@ -979,6 +1047,30 @@ static int patch_protobox_defer(kern_t *tv, bool required) {
         if ((w[n] & 0xffffffe0) != 0x52b00000 || (w[n + 1] & 0xffffffe0) != 0xd2c000a0 ||
             w[n + 2] != 0x52800020) continue;
         site = n + 1; nmatch++;
+    }
+    if (!nmatch) {
+        int n18 = 0;
+        for (int64_t d = 0; d + 1 < nw; d++) {
+            if ((w[d] & 0xfffffc1f) != 0xf9400401 || (w[d + 1] & 0xff00001f) != 0xb4000001) continue;
+            int64_t n = d + 1 + sext((w[d + 1] >> 5) & 0x7ffff, 19);
+            if (n < 0 || n + 5 >= nw) continue;
+            unsigned rt = regd(w[n]), rn = regd(w[n + 3]);
+            if ((w[n] & 0xffffffe0) != 0xd2c20000 ||                  /* mov xT,#0x100000000000 */
+                (w[n + 1] & 0xfffffc1f) != (0xeb00001f | rt << 16) || /* cmp xB,xT */
+                w[n + 2] != 0x1a9f07e0 ||                             /* cset w0,ne */
+                (w[n + 3] & 0xffffffe0) != 0x528000a0 ||              /* mov wD,#5 */
+                (w[n + 4] & 0xffffffe0) != (0x1a9f1000 | rn << 5) ||  /* csel wR,wD,wzr,ne */
+                (w[n + 5] & 0xffffffe0) != 0x52b00000) continue;      /* mov wP,#0x80000000 */
+            site = n; n18++;
+        }
+        if (n18 == 1) {
+            uint64_t pc = S->vm + 4 * (uint64_t)site;
+            wr32(tv, pc + 8, 0x52800000);
+            wr32(tv, pc + 12, 0x52800000 | regd(w[site + 3]));
+            fprintf(stderr, "  missing-layer denial @ %#llx -> allow (autobox)\n", (unsigned long long)pc);
+            return 0;
+        }
+        nmatch = n18;
     }
     if (!nmatch && !required) return 0;
     if (nmatch != 1) {
