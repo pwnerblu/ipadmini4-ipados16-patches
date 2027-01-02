@@ -50,9 +50,24 @@
  * the zero padding after the kext's code (there is no room after the original
  * table), points _setLDO at it and raises the limit to 0x16.
  *
+ * iPad Air 2 backlight ([10], only with --air2)
+ * --------------------------------------------
+ * The mini 4 has a separate lp8559 backlight chip.  On the Air 2 the D2207
+ * drives the backlight itself: the level arrives over DWI, and the device
+ * tree's "function-backlight_enable" ('bklE') points at the PMU.
+ * AppleD2186PMU knows neither part, so [10] adds what the 15.8.8
+ * AppleD2207PMU does:
+ *  - start(): WLED control register 0x605 = (old & 0xf2) | 4, then |= 2.
+ *  - 'bklE' function: register 0x604 = 0x3f (wled-enables) for on, 0 for off;
+ *    reading it returns bit 0.
+ * The function object is an AppleD2186PMUSTATFunction: its init only stores
+ * the PMU and the property data, and its callFunction branches to the cave,
+ * which handles 'bklE' and passes everything else on to the original code.
+ * tvOS 16.x kernels only; other layouts are refused.
+ *
  * Usage:
  *   cc -O2 -Wall -Wextra -o pmupatch_d2207 pmupatch_d2207.c
- *   ./pmupatch_d2207 [-n] [-k] [-K] [-B] [-G] [-L] [-v] in.raw [out.raw]
+ *   ./pmupatch_d2207 [-n] [-k] [-K] [-B] [-G] [-L] [--air2] [-v] in.raw [out.raw]
  *
  *   -n  dry run
  *   -k  keep RTC/watchdog personalities (default)
@@ -60,6 +75,7 @@
  *   -B  skip 5V boost trampoline
  *   -G  skip D2207 GPIO register encoding patch
  *   -L  skip rails 21..23 (leaves Oscar/M8 without power)
+ *   --air2  add the iPad Air 2 (J81/J82) backlight support
  *   -v  verbose
  */
 
@@ -254,6 +270,192 @@ static uint32_t BOOST_CAVE_BODY[CAVE_BODY_WORDS] = {
 #define GPIO_CAVE_GAP  0x40u
 
 /* ── Helpers ──────────────────────────────────────────────────────────────── */
+
+/* ------------------------------------------------------------------ */
+/* [10] iPad Air 2 backlight.                                         */
+/*                                                                    */
+/* Hook sites in AppleD2186PMU.  `mask` 0 = word not compared; the    */
+/* hooked word itself is checked separately (original or our branch). */
+/* ------------------------------------------------------------------ */
+typedef struct { uint32_t word, mask; } sigw_t;
+#define W(x)   { x, 0xffffffffu }
+#define W_ANY  { 0, 0 }
+#define W_BCC(c) { 0x54000000u|(c), 0xff00001fu }
+
+/* start(): end of the register 0x11 update, x19 = PMU. */
+static const sigw_t SIG_BL_START[] = {
+    W(0x39009fe8u), /* strb w8, [sp, #0x27]     */
+    W(0xf9400268u), /* ldr  x8, [x19]           */
+    W(0xf942e908u), /* ldr  x8, [x8, #0x5d0]    */
+    W(0x91009fe2u), /* add  x2, sp, #0x27       */
+    W(0xaa1303e0u), /* mov  x0, x19             */
+    W(0x52800221u), /* mov  w1, #0x11           */
+    W(0x52800023u), /* mov  w3, #1              */
+    W(0xd63f0100u), /* blr  x8                  */
+    W_ANY,          /* strb wzr, [x19, #0x1f0]  <- hook */
+    W(0xf9400288u), /* ldr  x8, [x20]           */
+    W(0xf9408d08u), /* ldr  x8, [x8, #0x118]    */
+};
+#define IDX_BL_START 8
+#define INSN_BL_START 0x3907c27fu
+
+/* callPlatformFunction(), "get function": w8 = function code. */
+static const sigw_t SIG_BL_GETFN[] = {
+    W(0xf9400008u), /* ldr  x8, [x0]            */
+    W(0xf9406d08u), /* ldr  x8, [x8, #0xd8]     */
+    W(0xd63f0100u), /* blr  x8                  */
+    W_ANY,          /* ldr  w8, [x0, #4]        <- hook */
+    W(0x528e4cc9u), /* mov  w9, #0x7266         */
+    W(0x72ac6d09u), /* movk w9, #0x6368, lsl 16 */
+    W(0x6b09011fu), /* cmp  w8, w9              */
+};
+#define IDX_BL_GETFN 3
+#define INSN_BL_GETFN 0xb9400408u
+
+/* 'STAT' case; its last four words create the function object. */
+static const sigw_t SIG_BL_STAT[] = {
+    W(0x52882a89u), /* mov  w9, #0x4154         */
+    W(0x72aa6a89u), /* movk w9, #0x5354, lsl 16 */
+    W(0x6b09011fu), /* cmp  w8, w9              */
+    W_BCC(1),       /* b.ne none                */
+    W(0xf94002c8u), /* ldr  x8, [x22]           */
+    W(0xf9405108u), /* ldr  x8, [x8, #0xa0]     */
+    W(0xaa1603e0u), /* mov  x0, x22             */
+    W(0xd63f0100u), /* blr  x8      getLength() */
+    W(0x7100301fu), /* cmp  w0, #0xc            */
+    W_BCC(3),       /* b.lo none                */
+    { 0x90000000u, 0x9f00001fu }, /* adrp x0, type       */
+    { 0x91000000u, 0xffc003ffu }, /* add  x0, x0, type   */
+    W(0x52800701u), /* mov  w1, #0x38           */
+    { 0x94000000u, 0xfc000000u }, /* bl   kalloc_type    */
+};
+#define IDX_BL_STAT_NEW 10
+
+/* AppleD2186PMUSTATFunction::callFunction entry. */
+static const sigw_t SIG_BL_CALL[] = {
+    W_ANY,          /* sub  sp, sp, #0x40       <- hook */
+    W(0xa90157f6u), /* stp  x22, x21, [sp, #0x10] */
+    W(0xa9024ff4u), /* stp  x20, x19, [sp, #0x20] */
+    W(0xa9037bfdu), /* stp  x29, x30, [sp, #0x30] */
+    W(0x9100c3fdu), /* add  x29, sp, #0x30      */
+    W(0x39003fffu), /* strb wzr, [sp, #0xf]     */
+    { 0xb4000001u, 0xff00001fu }, /* cbz x1, badarg */
+    W(0xaa0103f3u), /* mov  x19, x1             */
+    W(0xaa0003f4u), /* mov  x20, x0             */
+    W(0xf9401808u), /* ldr  x8, [x0, #0x30]     */
+    W(0x39c0210au), /* ldrsb w10, [x8, #8]      */
+};
+#define IDX_BL_CALL 0
+#define INSN_BL_CALL 0xd10103ffu
+
+/* The cave; the BL_*_AT words are branches filled in at runtime. */
+#define BL_START_BACK_AT 41
+#define BL_GETFN_AT      42
+#define BL_GETFN_NEW_AT  47
+#define BL_GETFN_BACK_AT 48
+#define BL_CALL_AT       49
+#define BL_CALL_BACK_AT  56
+static uint32_t BL_CAVE[] = {
+    /* --- start(): x19 = PMU --- */
+    0x3907c27f, /* strb wzr, [x19, #0x1f0]   (displaced) */
+    0xd10043ff, /* sub  sp, sp, #0x10 */
+    0x39003fff, /* strb wzr, [sp, #0xf] */
+    0xf9400268, /* ldr  x8, [x19] */
+    0xf942e508, /* ldr  x8, [x8, #0x5c8]     read registers */
+    0x91003fe2, /* add  x2, sp, #0xf */
+    0xaa1303e0, /* mov  x0, x19 */
+    0x5280c0a1, /* mov  w1, #0x605 */
+    0x52800023, /* mov  w3, #1 */
+    0xd63f0100, /* blr  x8 */
+    0x39403fe8, /* ldrb w8, [sp, #0xf] */
+    0x52801e49, /* mov  w9, #0xf2 */
+    0x0a090108, /* and  w8, w8, w9 */
+    0x321e0108, /* orr  w8, w8, #4 */
+    0x39003fe8, /* strb w8, [sp, #0xf] */
+    0xf9400268, /* ldr  x8, [x19] */
+    0xf942e908, /* ldr  x8, [x8, #0x5d0]     write registers */
+    0x91003fe2, /* add  x2, sp, #0xf */
+    0xaa1303e0, /* mov  x0, x19 */
+    0x5280c0a1, /* mov  w1, #0x605 */
+    0x52800023, /* mov  w3, #1 */
+    0xd63f0100, /* blr  x8 */
+    0x39003fff, /* strb wzr, [sp, #0xf] */
+    0xf9400268, /* ldr  x8, [x19] */
+    0xf942e508, /* ldr  x8, [x8, #0x5c8] */
+    0x91003fe2, /* add  x2, sp, #0xf */
+    0xaa1303e0, /* mov  x0, x19 */
+    0x5280c0a1, /* mov  w1, #0x605 */
+    0x52800023, /* mov  w3, #1 */
+    0xd63f0100, /* blr  x8 */
+    0x39403fe8, /* ldrb w8, [sp, #0xf] */
+    0x321f0108, /* orr  w8, w8, #2 */
+    0x39003fe8, /* strb w8, [sp, #0xf] */
+    0xf9400268, /* ldr  x8, [x19] */
+    0xf942e908, /* ldr  x8, [x8, #0x5d0] */
+    0x91003fe2, /* add  x2, sp, #0xf */
+    0xaa1303e0, /* mov  x0, x19 */
+    0x5280c0a1, /* mov  w1, #0x605 */
+    0x52800023, /* mov  w3, #1 */
+    0xd63f0100, /* blr  x8 */
+    0x910043ff, /* add  sp, sp, #0x10 */
+    0,          /* b    start() hook + 4 */
+    /* --- get function: x0 = property bytes --- */
+    0xb9400408, /* ldr  w8, [x0, #4]         (displaced) */
+    0x528d88a9, /* mov  w9, #0x6c45          'bklE' */
+    0x72ac4d69, /* movk w9, #0x626b, lsl #16 */
+    0x6b09011f, /* cmp  w8, w9 */
+    0x54000041, /* b.ne 1f */
+    0,          /* b    create STAT function object */
+    0,          /* 1: b get function hook + 4 */
+    /* --- STATFunction::callFunction(this, void *in, void *out, ...) --- */
+    0xf9401808, /* ldr  x8, [x0, #0x30]      property bytes */
+    0xb9400508, /* ldr  w8, [x8, #4] */
+    0x528d88a9, /* mov  w9, #0x6c45 */
+    0x72ac4d69, /* movk w9, #0x626b, lsl #16 */
+    0x6b09011f, /* cmp  w8, w9 */
+    0x54000060, /* b.eq 1f */
+    0xd10103ff, /* sub  sp, sp, #0x40        (displaced) */
+    0,          /* b    callFunction hook + 4 */
+    0xd100c3ff, /* 1: sub sp, sp, #0x30 */
+    0xa9014ff4, /* stp  x20, x19, [sp, #0x10] */
+    0xa9027bfd, /* stp  x29, x30, [sp, #0x20] */
+    0x910083fd, /* add  x29, sp, #0x20 */
+    0xf9401400, /* ldr  x0, [x0, #0x28]      PMU */
+    0xf9400008, /* ldr  x8, [x0] */
+    0x39003fff, /* strb wzr, [sp, #0xf] */
+    0xb4000161, /* cbz  x1, 3f */
+    0xb9400029, /* ldr  w9, [x1] */
+    0x34000069, /* cbz  w9, 2f */
+    0x528007e9, /* mov  w9, #0x3f            wled-enables */
+    0x39003fe9, /* strb w9, [sp, #0xf] */
+    0xf942e908, /* 2: ldr x8, [x8, #0x5d0] */
+    0x91003fe2, /* add  x2, sp, #0xf */
+    0x5280c081, /* mov  w1, #0x604 */
+    0x52800023, /* mov  w3, #1 */
+    0xd63f0100, /* blr  x8 */
+    0x1400000e, /* b    5f */
+    0xb4000162, /* 3: cbz x2, 4f */
+    0xaa0203f3, /* mov  x19, x2 */
+    0xf942e508, /* ldr  x8, [x8, #0x5c8] */
+    0x91003fe2, /* add  x2, sp, #0xf */
+    0x5280c081, /* mov  w1, #0x604 */
+    0x52800023, /* mov  w3, #1 */
+    0xd63f0100, /* blr  x8 */
+    0x39403fe8, /* ldrb w8, [sp, #0xf] */
+    0x12000108, /* and  w8, w8, #1 */
+    0xb9000268, /* str  w8, [x19] */
+    0x14000003, /* b    5f */
+    0x52805780, /* 4: mov w0, #0x2bc */
+    0x72bc0000, /* movk w0, #0xe000, lsl #16 kIOReturnError */
+    0xa9427bfd, /* 5: ldp x29, x30, [sp, #0x20] */
+    0xa9414ff4, /* ldp  x20, x19, [sp, #0x10] */
+    0x9100c3ff, /* add  sp, sp, #0x30 */
+    0xd65f03c0, /* ret */
+};
+
+/* Distance from the end of AppleD2186PMU's code; leaves room for the [9] LDO
+ * table, and for the [5][7] caves where they land behind the same kext. */
+#define BL_CAVE_GAP 0x200u
 
 static int verbose;
 
@@ -675,9 +877,27 @@ static int entry_text_exec(const uint8_t *buf, size_t bufsz,
 
 /* ── main ──────────────────────────────────────────────────────────────── */
 
+/* Find the single place in [lo, lo+len) that matches a [10] signature. */
+static size_t find_bl_site(const uint8_t *buf, size_t lo, size_t len,
+                           const sigw_t *sig, size_t nw, const char *name)
+{
+    size_t at = 0, hits = 0;
+    for (size_t p = lo; p + 4*nw <= lo + len; p += 4) {
+        size_t i = 0;
+        while (i < nw && (rd32(buf+p+4*i) & sig[i].mask) == sig[i].word) i++;
+        if (i == nw) { at = p; hits++; }
+    }
+    if (hits != 1) {
+        fprintf(stderr, "error: --air2: %s found x%zu (expected exactly one); "
+                "kernel layout not supported, refusing\n", name, hits);
+        exit(1);
+    }
+    return at;
+}
+
 int main(int argc, char **argv)
 {
-    int dry=0, keep_rtc=1, no_boost=0, no_gpioenc=0, no_rails=0, ai=1;
+    int dry=0, keep_rtc=1, no_boost=0, no_gpioenc=0, no_rails=0, air2=0, ai=1;
 
     while (ai<argc && argv[ai][0]=='-' && argv[ai][1]) {
         if      (!strcmp(argv[ai],"-n")) dry=1;
@@ -686,12 +906,13 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[ai],"-B")) no_boost=1;
         else if (!strcmp(argv[ai],"-G")) no_gpioenc=1;
         else if (!strcmp(argv[ai],"-L")) no_rails=1;
+        else if (!strcmp(argv[ai],"--air2")) air2=1;
         else if (!strcmp(argv[ai],"-v")) verbose=1;
         else { fprintf(stderr,"unknown option %s\n",argv[ai]); return 2; }
         ai++;
     }
     if (argc-ai<1||argc-ai>2) {
-        fprintf(stderr,"usage: %s [-n] [-k] [-K] [-B] [-G] [-L] [-v] in.raw [out.raw]\n",
+        fprintf(stderr,"usage: %s [-n] [-k] [-K] [-B] [-G] [-L] [--air2] [-v] in.raw [out.raw]\n",
                 argv[0]); return 2;
     }
 
@@ -1069,8 +1290,66 @@ int main(int argc, char **argv)
                 die("gpio cave not zero-filled; refusing");
     }
 
+    /* ---- [10] Air 2 backlight: locate the hooks, build the cave ---- */
+    struct { size_t at; uint32_t old, new_; const char *name; } blh[3];
+    size_t bl = ((gx_foff + gx_sz + 15) & ~(size_t)15) + BL_CAVE_GAP;
+    int bl_done = !air2;
+    if (air2) {
+        uint64_t bl_va = plk_vm + (bl - plk_fo);
+        blh[0].at = 4*IDX_BL_START + find_bl_site(buf,gx_foff,gx_sz,
+                        SIG_BL_START,NELEM(SIG_BL_START),"PMU start()");
+        blh[1].at = 4*IDX_BL_GETFN + find_bl_site(buf,gx_foff,gx_sz,
+                        SIG_BL_GETFN,NELEM(SIG_BL_GETFN),"function lookup");
+        blh[2].at = 4*IDX_BL_CALL + find_bl_site(buf,gx_foff,gx_sz,
+                        SIG_BL_CALL,NELEM(SIG_BL_CALL),"STAT callFunction");
+        size_t mk = 4*IDX_BL_STAT_NEW + find_bl_site(buf,gx_foff,gx_sz,
+                        SIG_BL_STAT,NELEM(SIG_BL_STAT),"STAT function creation");
+        blh[0].old = INSN_BL_START; blh[0].name = "start()";
+        blh[1].old = INSN_BL_GETFN; blh[1].name = "function lookup";
+        blh[2].old = INSN_BL_CALL;  blh[2].name = "STAT callFunction";
+
+#define BL_VA(o) (plk_vm + ((o) - plk_fo))
+        blh[0].new_ = arm64_b(BL_VA(blh[0].at), bl_va);
+        blh[1].new_ = arm64_b(BL_VA(blh[1].at), bl_va + 4*BL_GETFN_AT);
+        blh[2].new_ = arm64_b(BL_VA(blh[2].at), bl_va + 4*BL_CALL_AT);
+        BL_CAVE[BL_START_BACK_AT] =
+            arm64_b(bl_va + 4*BL_START_BACK_AT, BL_VA(blh[0].at) + 4);
+        BL_CAVE[BL_GETFN_NEW_AT] =
+            arm64_b(bl_va + 4*BL_GETFN_NEW_AT, BL_VA(mk));
+        BL_CAVE[BL_GETFN_BACK_AT] =
+            arm64_b(bl_va + 4*BL_GETFN_BACK_AT, BL_VA(blh[1].at) + 4);
+        BL_CAVE[BL_CALL_BACK_AT] =
+            arm64_b(bl_va + 4*BL_CALL_BACK_AT, BL_VA(blh[2].at) + 4);
+#undef BL_VA
+
+        if (kva_to_foff(bl_va) != bl ||
+            kva_to_foff(bl_va + sizeof(BL_CAVE) - 1) != bl + sizeof(BL_CAVE) - 1 ||
+            bl + sizeof(BL_CAVE) > (size_t)fsz)
+            die("--air2: no mapped space for the backlight cave");
+        if (bl < bc + cave_need && bc < bl + sizeof(BL_CAVE))
+            die("--air2: backlight cave overlaps the boost/GPIO caves");
+        if (ldo_new && ldo_new < bl + sizeof(BL_CAVE) && bl < ldo_new + LDO_FULL_BYTES)
+            die("--air2: backlight cave overlaps the LDO table");
+
+        int n_old = 0, n_new = 0;
+        for (int i=0; i<3; i++) {
+            uint32_t w = rd32(buf + blh[i].at);
+            n_old += w == blh[i].old; n_new += w == blh[i].new_;
+        }
+        if (n_new == 3) {
+            if (memcmp(buf + bl, BL_CAVE, sizeof(BL_CAVE)))
+                die("--air2: hooks present but cave content unexpected");
+            bl_done = 1;
+        } else if (n_old == 3) {
+            for (size_t i=0; i<sizeof(BL_CAVE); i++)
+                if (buf[bl+i]) die("--air2: backlight cave is not zero-filled; refusing");
+        } else {
+            die("--air2: unexpected instruction at a hook; refusing");
+        }
+    }
+
     if (plist_done&&tab_done&&n_msk==0&&n_gpio==0&&(no_boost||boost_done)&&
-        gpioenc_done&&rails_done) {
+        gpioenc_done&&rails_done&&bl_done) {
         printf("Already fully patched. Nothing to do.\n");
         free(buf); return 0;
     }
@@ -1215,6 +1494,21 @@ int main(int argc, char **argv)
                 die("post-patch: LDO table reference verification failed");
     }
 
+    /* ---- [10] Air 2 backlight ---- */
+    if (air2 && bl_done) {
+        printf("[10] Air 2 backlight already installed\n");
+    } else if (air2) {
+        memcpy(buf + bl, BL_CAVE, sizeof(BL_CAVE));
+        for (int i=0; i<3; i++) {
+            wr32(buf + blh[i].at, blh[i].new_);
+            if (verbose)
+                printf("      @file+0x%zx %08x -> %08x  %s\n", blh[i].at,
+                       blh[i].old, blh[i].new_, blh[i].name);
+        }
+        printf("[10] Air 2 backlight: DWI level control + 'bklE', cave @file+0x%zx "
+               "(%zu insns)\n", bl, NELEM(BL_CAVE));
+    }
+
     /* ---- post-patch verification ---- */
     if (count_bytes(buf,(size_t)fsz,D2207_LDO_TABLE,LDO_BYTES,NULL)<1)
         die("post-patch: D2207 LDO table not present");
@@ -1251,13 +1545,21 @@ int main(int argc, char **argv)
             die("post-patch: D2207 GPIO encoding verification failed");
     }
 
-    printf("Verified: pmu,d2207 match, D2207 LDO table, masks, GPIO guard%s%s%s.\n",
+    if (air2) {
+        if (memcmp(buf + bl, BL_CAVE, sizeof(BL_CAVE)))
+            die("post-patch: backlight cave verification failed");
+        for (int i=0; i<3; i++)
+            if (rd32(buf + blh[i].at) != blh[i].new_)
+                die("post-patch: backlight hook verification failed");
+    }
+
+    printf("Verified: pmu,d2207 match, D2207 LDO table, masks, GPIO guard%s%s%s%s.\n",
            no_boost?"":", 5V boost", no_gpioenc?"":", D2207 GPIO encoding",
-           no_rails?"":", rails 21..23");
-    printf("\nLimits: %s5V boost is set-only; D2207 backlight/"
-           "WLED/LCM, IDAC, and charger input-current code remain absent;\n"
+           no_rails?"":", rails 21..23", air2?", Air 2 backlight":"");
+    printf("\nLimits: %s5V boost is set-only; D2207 %s"
+           "LCM, IDAC, and charger input-current code remain absent;\n"
            "       GPIO bulk read/write still uses the D2186 42-byte layout.\n",
-           no_rails?"ldo21+ rejected; ":"");
+           no_rails?"ldo21+ rejected; ":"", air2?"":"backlight/WLED/");
 
     if (dry) {
         printf("Dry run; nothing written.\n");
