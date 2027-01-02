@@ -4,12 +4,16 @@
  * Extract AGXMetalA8 (or another image) from a tvOS 16.x arm64 dyld shared
  * cache and rebuild it as a standalone Mach-O dylib that dyld can load from
  * the root filesystem of the (unofficial) iPadOS 16.x iPad mini 4 port.
+ * Also takes AGXMetalA8X (iPad Air 2) from an iPadOS 15.8 cache, there is no
+ * 16.x build of that one:
+ *   ./agxextractor -i /System/Library/Extensions/AGXMetalA8X.bundle/AGXMetalA8X \
+ *                  <iPadOS 15.8 dyld cache dir> AGXMetalA8X
  *
  * Usage:
  *   cc -O2 -Wall -Wextra -o agxextractor agxextractor.c
- *   ./agxextractor [-v] [-f] [-i image] [-p profile] <tvOS dyld cache dir> <out>
+ *   ./agxextractor [-v] [-f] [-i image] [-p profile] <dyld cache dir> <out>
  *
- *   <tvOS dyld cache dir>  e.g. /Volumes/ParisB20K71.J42dOS/System/Library/Caches/com.apple.dyld
+ *   <dyld cache dir>       e.g. /Volumes/ParisB20K71.J42dOS/System/Library/Caches/com.apple.dyld
  *                          (a path to dyld_shared_cache_arm64 itself also works)
  *   <out>                  output AGXMetalA8 binary
  *   -i image               install path of the image to extract
@@ -45,6 +49,9 @@
  *     from the .symbols subcache when present), clears MH_DYLIB_IN_CACHE.
  *   - LC_BUILD_VERSION platform -> 2 (iOS).
  *   - featureProfile: tvOS GPU family 1 (30000) -> MTLFeatureSet_iOS_GPUFamily2_v1 (1).
+ *   - iOS 15 caches: follows calls made through other images' __stubs, takes
+ *     the selector base from libobjc, and moves the render pass flag loads to
+ *     the offsets iOS 16's Metal uses (see fix_metal_abi).
  *
  * Needs on-device validation.
  */
@@ -405,6 +412,8 @@ static range_t *ranges;   /* image segments, sorted */
 static int nranges;
 static range_t *sranges;  /* cstring sections of all images, sorted */
 static int nsranges;
+static range_t *stranges; /* symbol stub sections of all images, sorted */
+static int nstranges;
 static const cfile_t *symfile;
 
 static const cfile_t *map_file(const char *path, int must)
@@ -554,8 +563,8 @@ static void open_cache(const char *arg)
         die("%s: expected an arm64 (not arm64e) dyld cache, magic is '%.16s'", path, (const char *)mainhdr);
     uint32_t moff = rd32(mainhdr + 0x10);
     uint32_t platform = rd32(mainhdr + 0xd8);
-    if (platform != PLATFORM_TVOS)
-        note("warning: cache platform is %u, expected 3 (tvOS)\n", platform);
+    if (platform != PLATFORM_TVOS && platform != PLATFORM_IOS)
+        note("warning: cache platform is %u, expected 3 (tvOS) or 2 (iOS)\n", platform);
     add_mappings(mf);
     cache_base = maps[0].addr;
 
@@ -669,7 +678,8 @@ static void load_images(void)
     }
     nimages = (int)icnt;
     images = xcalloc(icnt, sizeof(image_t));
-    int rcap = 4096, scap = 4096;
+    int rcap = 4096, scap = 4096, stcap = 4096;
+    stranges = xcalloc(stcap, sizeof(range_t));
     ranges = xcalloc(rcap, sizeof(range_t));
     sranges = xcalloc(scap, sizeof(range_t));
 
@@ -708,6 +718,11 @@ static void load_images(void)
                         if (nsranges == scap)
                             sranges = xrealloc(sranges, sizeof(range_t) * (scap *= 2));
                         sranges[nsranges++] = (range_t){ rd64(sp + 32), rd64(sp + 32) + rd64(sp + 40), i, 0 };
+                    }
+                    if ((rd32(sp + 64) & 0xff) == S_SYMBOL_STUBS) {
+                        if (nstranges == stcap)
+                            stranges = xrealloc(stranges, sizeof(range_t) * (stcap *= 2));
+                        stranges[nstranges++] = (range_t){ rd64(sp + 32), rd64(sp + 32) + rd64(sp + 40), i, 0 };
                     }
                 }
             } else if (cmd == LC_ID_DYLIB) {
@@ -756,6 +771,7 @@ static void load_images(void)
     }
     qsort(ranges, nranges, sizeof(range_t), cmp_range);
     qsort(sranges, nsranges, sizeof(range_t), cmp_range);
+    qsort(stranges, nstranges, sizeof(range_t), cmp_range);
 }
 
 /* --- export tries --- */
@@ -1170,8 +1186,12 @@ static void parse_target(const char *ipath)
     }
     if (nsegs < 2 || strcmp(segs[0].name, "__TEXT") || le_seg != nsegs - 1)
         die("unexpected segment layout");
-    if (segs[0].vm != T->base || segs[0].abase != segs[0].vm)
+    /* iOS 15 caches only align images to 4K. The Mach-O header has to be at the
+     * start of the file, so __TEXT begins its first page whatever its offset in
+     * the cache page was; ADRP only needs the low 12 bits to stay the same. */
+    if (segs[0].vm != T->base || (segs[0].vm & 0xfff))
         die("__TEXT is not page aligned");
+    segs[0].abase = segs[0].vm;
 }
 
 static const uint8_t *find_lc(uint32_t want)
@@ -1265,7 +1285,7 @@ static void load_imports(void)
             im->addr = a;
             nres++;
         } else {
-            vnote("  note: %s not found in the tvOS cache%s\n", im->name, im->weak ? " (weak)" : "");
+            vnote("  note: %s not found in the cache%s\n", im->name, im->weak ? " (weak)" : "");
         }
     }
     imp_by_addr = xcalloc(nsyms, sizeof(aimp_t));
@@ -1273,7 +1293,7 @@ static void load_imports(void)
         if (imports[i].resolved)
             imp_by_addr[nimp_by_addr++] = (aimp_t){ imports[i].addr, i };
     qsort(imp_by_addr, nimp_by_addr, sizeof(aimp_t), cmp_aimp);
-    note("imports: %d undefined symbols, %d resolved in the tvOS cache\n", nund, nres);
+    note("imports: %d undefined symbols, %d resolved in the cache\n", nund, nres);
 }
 
 /* first index in imp_by_addr with addr >= a */
@@ -1701,7 +1721,10 @@ static int ends_window(uint32_t q, uint32_t rd)
 static int follow_island(uint64_t t, uint64_t *out)
 {
     for (int depth = 0; depth < 8; depth++) {
-        if (owner_of(t) >= 0) {
+        /* iOS 15 caches share stubs: a far call may go through the __stubs of
+         * any image in branch range, so only stop at something that isn't one,
+         * or that is itself the import (stub of a resolver function) */
+        if (owner_of(t) >= 0 && (find_range(stranges, nstranges, t) < 0 || import_at(t, 0, 1) >= 0)) {
             *out = t;
             return 1;
         }
@@ -1729,6 +1752,131 @@ static int follow_island(uint64_t t, uint64_t *out)
     return 0;
 }
 
+/* does q write general purpose register r? (branches are handled by the caller) */
+static int writes_gpr(uint32_t q, uint32_t r)
+{
+    uint32_t rt = q & 31, rn = (q >> 5) & 31, rs = (q >> 16) & 31, rt2 = (q >> 10) & 31, v = (q >> 26) & 1;
+    uint32_t op0 = (q >> 25) & 15;
+    if ((op0 & 14) == 8) /* data processing, immediate */
+        return rt == r;
+    if ((op0 & 7) == 5) /* data processing, register; ccmp/ccmn only set flags */
+        return rt == r && (q & 0x1fe00000u) != 0x1a400000u;
+    if ((op0 & 7) == 7) { /* FP/SIMD: only the moves and conversions to a GPR */
+        if (rt != r)
+            return 0;
+        if ((q & 0x7f20fc00u) == 0x1e200000u) { /* fcvt*, fmov <-> integer */
+            uint32_t op = (q >> 16) & 7;
+            return op != 2 && op != 3 && op != 7;
+        }
+        if ((q & 0x7f200000u) == 0x1e000000u) /* fixed point */
+            return ((q >> 16) & 7) < 2;
+        return (q & 0xbfe0ec00u) == 0x0e002c00u; /* smov, umov */
+    }
+    if ((op0 & 5) != 4)
+        return 0;
+    if (is_ldst_pair(q)) {
+        if (((q >> 23) & 1) && rn == r)
+            return 1;
+        return !v && ((q >> 22) & 1) && (rt == r || rt2 == r);
+    }
+    if ((q & 0x3b000000u) == 0x18000000u) /* load literal */
+        return !v && rt == r;
+    if ((q & 0x3a000000u) == 0x38000000u) { /* load/store register */
+        uint32_t opc = (q >> 22) & 3;
+        if (!(q & 0x01000000u)) {
+            if (!(q & 0x00200000u) && (q & 0x400u) && rn == r)
+                return 1; /* pre/post index */
+            if ((q & 0x00200c00u) == 0x00200000u)
+                return !v && rt == r; /* atomics */
+        }
+        return !v && opc && rt == r;
+    }
+    if ((q & 0x3f000000u) == 0x08000000u) /* exclusive, ordered, cas */
+        return rt == r || rt2 == r || rs == r;
+    return (q & 0x00800000u) && rn == r; /* SIMD structures, post index */
+}
+
+/* does q read r other than as the base of an add/ldr that completes an ADRP? */
+static int reads_gpr_oddly(uint32_t q, uint32_t r)
+{
+    uint32_t rt = q & 31, rn = (q >> 5) & 31, rm = (q >> 16) & 31, v = (q >> 26) & 1, op0 = (q >> 25) & 15;
+    if ((op0 & 14) == 8)
+        return (q & 0x1f000000u) != 0x10000000u && (q & 0x1f800000u) != 0x12800000u && rn == r;
+    if ((op0 & 7) == 5)
+        return rn == r || rm == r;
+    if ((op0 & 5) == 4) {
+        if (rn == r && (q & 0x3b000000u) != 0x18000000u)
+            return 1;
+        if (is_ldst_pair(q))
+            return !v && !((q >> 22) & 1) && (rt == r || ((q >> 10) & 31) == r);
+        if ((q & 0x3b200c00u) == 0x38200800u && rm == r)
+            return 1;
+        return !v && (q & 0x3a000000u) == 0x38000000u && !((q >> 22) & 3) && rt == r;
+    }
+    return 0;
+}
+
+/*
+ * Every instruction that completes the ADRP at index k, over all paths. The
+ * compiler hoists ADRPs and shares them between blocks. Returns -1 when the
+ * page is used in a way that can't be followed.
+ */
+#define MAX_USES 64
+static int adrp_uses(const uint8_t *src, uint64_t n, uint64_t k, uint32_t rd, uint64_t *use)
+{
+    static uint32_t *seen, epoch;
+    static uint64_t *work, cap;
+    if (cap < n) {
+        free(seen);
+        free(work);
+        seen = xcalloc(n, sizeof(*seen));
+        work = xcalloc(n, sizeof(*work));
+        cap = n;
+        epoch = 0;
+    }
+    epoch++;
+    int nu = 0;
+    uint64_t nw = 0;
+#define PUSH(x) do { uint64_t x_ = (x); if (x_ < n && seen[x_] != epoch) { seen[x_] = epoch; work[nw++] = x_; } } while (0)
+    PUSH(k + 1);
+    while (nw) {
+        uint64_t j = work[--nw];
+        uint32_t q = rd32(src + 4 * j);
+        if ((q & 0xfc000000u) == 0x14000000u) { /* b */
+            PUSH(j + (uint64_t)sext(q & 0x3ffffff, 26));
+            continue;
+        }
+        if ((q & 0xfc000000u) == 0x94000000u || (q & 0xfffffc1fu) == 0xd63f0000u) { /* bl, blr */
+            if (rd > 18 && rd != 30)
+                PUSH(j + 1);
+            continue;
+        }
+        if ((q & 0xfe000000u) == 0xd6000000u || (q & 0xffe0001fu) == 0xd4200000u || q >> 16 == 0) /* br, ret, brk, udf */
+            continue;
+        if ((q & 0x7e000000u) == 0x34000000u || (q & 0xff000000u) == 0x54000000u) { /* cbz, b.cond */
+            PUSH(j + (uint64_t)sext((q >> 5) & 0x7ffff, 19));
+            PUSH(j + 1);
+            continue;
+        }
+        if ((q & 0x7e000000u) == 0x36000000u) { /* tbz */
+            PUSH(j + (uint64_t)sext((q >> 5) & 0x3fff, 14));
+            PUSH(j + 1);
+            continue;
+        }
+        if ((is_add_imm(q) || is_ldst_uimm(q)) && ((q >> 5) & 31) == rd) {
+            if (nu == MAX_USES)
+                return -1;
+            use[nu++] = j;
+        } else if (reads_gpr_oddly(q, rd)) {
+            return -1;
+        }
+        if (!writes_gpr(q, rd))
+            PUSH(j + 1);
+    }
+#undef PUSH
+    return nu;
+}
+
 static int patch_code(void)
 {
     int nbl = 0, ngot = 0, nsel = 0, nadrp = 0, nlocal = 0;
@@ -1739,6 +1887,7 @@ static int patch_code(void)
             continue;
         uint64_t n = s->size / 4;
         uint8_t *o = outp(s->addr, s->size);
+        const uint8_t *src = vmp_must(s->addr, s->size);
         for (uint64_t k = 0; k < n; k++) {
             uint64_t pc_old = s->addr + 4 * k;
             uint32_t ins = rd32(o + 4 * k);
@@ -1793,59 +1942,74 @@ static int patch_code(void)
                 nadrp++;
                 continue;
             }
-            if (pk < 0) {
-                unres("adrp (no pair)", pc_old, page);
+            /* the cache builder moved this off the image: undo it at every use */
+            uint64_t use[MAX_USES];
+            int nu = adrp_uses(src, n, k, rd, use);
+            if (nu <= 0) {
+                unres(nu ? "adrp (page escapes)" : "adrp (no use)", pc_old, page);
                 continue;
             }
-            uint64_t pc_pair = s->addr + 4 * (uint64_t)pk;
-            if (is_ldr_x_uimm(pq)) {
-                /* load from a uniqued GOT slot */
-                if (owner_of(full) >= 0) {
-                    unres("direct load from another image", pc_old, full);
-                    continue;
-                }
-                uint64_t v = vmptr(full), slot;
-                if (v && in_image(v)) {
-                    /* GOT entry for a local symbol: materialise the address directly */
-                    uint64_t nv = map_old(v);
-                    wr32(o + 4 * k, enc_adrp(rd, map_old(pc_old), nv));
-                    wr32(o + 4 * pk, 0x91000000u | (uint32_t)(nv & 0xfff) << 10 | (pq & 0x3ff));
-                    nlocal++;
-                    continue;
-                }
-                if (!v || !got_for_value(v, &slot)) {
-                    unres("GOT load", pc_old, v);
-                    continue;
-                }
-                uint64_t ns = map_old(slot);
-                wr32(o + 4 * k, enc_adrp(rd, map_old(pc_old), ns));
-                wr32(o + 4 * pk, (pq & ~(0xfffu << 10)) | (uint32_t)((ns & 0xfff) / 8) << 10);
-                ngot++;
-            } else if (is_add_x_imm(pq) && !((pq >> 22) & 1)) {
-                uint64_t ref = 0;
-                const char *str = looks_like_pool_string(full) ? vmstr(full) : NULL;
-                uint64_t sr;
-                if (str && selrefs >= 0 && hm_get(&selref_by_str, str, &sr)) {
-                    ref = sr; /* selector: back to a selref load */
-                    nsel++;
-                } else if (got_for_value(full, &sr)) {
-                    ref = sr;
-                    ngot++;
-                } else if (str && own_string_for(full, &sr)) {
-                    uint64_t nv = map_old(sr);
-                    wr32(o + 4 * k, enc_adrp(rd, map_old(pc_old), nv));
-                    wr32(o + 4 * pk, (pq & ~(0xfffu << 10)) | (uint32_t)(nv & 0xfff) << 10);
-                    continue;
+            uint64_t newpage = 0;
+            for (int u = 0; u < nu; u++) {
+                uint64_t target;
+                uint32_t q = rd32(src + 4 * use[u]), nq;
+                full = page + pair_offset(q);
+                if (is_ldr_x_uimm(q)) {
+                    /* load from a uniqued GOT slot */
+                    if (owner_of(full) >= 0) {
+                        unres("direct load from another image", pc_old, full);
+                        break;
+                    }
+                    uint64_t v = vmptr(full), slot;
+                    if (v && in_image(v)) {
+                        /* GOT entry for a local symbol: materialise the address directly */
+                        target = map_old(v);
+                        nq = 0x91000000u | (uint32_t)(target & 0xfff) << 10 | (q & 0x3ff);
+                        nlocal++;
+                    } else if (v && got_for_value(v, &slot)) {
+                        target = map_old(slot);
+                        nq = (q & ~(0xfffu << 10)) | (uint32_t)((target & 0xfff) / 8) << 10;
+                        ngot++;
+                    } else {
+                        unres("GOT load", pc_old, v);
+                        break;
+                    }
+                } else if (is_add_x_imm(q) && !((q >> 22) & 1)) {
+                    const char *str = looks_like_pool_string(full) ? vmstr(full) : NULL;
+                    uint64_t sr;
+                    if (str && selrefs >= 0 && hm_get(&selref_by_str, str, &sr)) {
+                        target = map_old(sr); /* selector: back to a selref load */
+                        nsel++;
+                    } else if (got_for_value(full, &sr)) {
+                        target = map_old(sr);
+                        ngot++;
+                    } else if (str && own_string_for(full, &sr)) {
+                        target = map_old(sr);
+                    } else {
+                        unres("adrp+add", pc_old, full);
+                        break;
+                    }
+                    if (in_sect(selrefs, sr) || in_sect(got_sect, sr)) /* ADD -> LDR Xd, [Xn, #ref] */
+                        nq = 0xf9400000u | (uint32_t)((target & 0xfff) / 8) << 10 | (q & 0x3ff);
+                    else
+                        nq = (q & ~(0xfffu << 10)) | (uint32_t)(target & 0xfff) << 10;
                 } else {
-                    unres("adrp+add", pc_old, full);
-                    continue;
+                    unres("adrp pair", s->addr + 4 * use[u], full);
+                    break;
                 }
-                uint64_t nr = map_old(ref);
-                wr32(o + 4 * k, enc_adrp(rd, map_old(pc_old), nr));
-                /* ADD Xd, Xn, #off  ->  LDR Xd, [Xn, #ref] */
-                wr32(o + 4 * pk, 0xf9400000u | (uint32_t)((nr & 0xfff) / 8) << 10 | (pq & 0x3ff));
-            } else {
-                unres("adrp pair", pc_pair, full);
+                if (u && (target & ~0xfffull) != newpage) {
+                    unres("adrp shared by targets on different pages", pc_old, full);
+                    break;
+                }
+                newpage = target & ~0xfffull;
+                /* several ADRPs may reach one use, they have to agree on it */
+                uint32_t cur = rd32(o + 4 * use[u]);
+                if (cur != q && cur != nq) {
+                    unres("conflicting edits", s->addr + 4 * use[u], full);
+                    break;
+                }
+                wr32(o + 4 * use[u], nq);
+                wr32(o + 4 * k, enc_adrp(rd, map_old(pc_old), target));
             }
         }
     }
@@ -1857,11 +2021,41 @@ static int patch_code(void)
 
 /* ---------------------------------------------------------------- objc */
 
+/* iOS/tvOS 15: no ObjCOptimizationHeader yet, the base is in libobjc's
+ * objc_opt_t (version 16, __TEXT,__objc_opt_ro), relative to the struct */
+static void load_selbase_v15(void)
+{
+    uint64_t v;
+    if (!hm_get(&path_map, "/usr/lib/libobjc.A.dylib", &v))
+        return;
+    uint32_t ncmds;
+    const uint8_t *lc = img_lc(&images[v], &ncmds);
+    for (uint32_t k = 0; k < ncmds; k++, lc += rd32(lc + 4)) {
+        if (rd32(lc) != LC_SEGMENT_64)
+            continue;
+        for (uint32_t j = 0; j < rd32(lc + 64); j++) {
+            const uint8_t *sp = lc + 72 + 80 * j;
+            if (strncmp((const char *)sp, "__objc_opt_ro", 16))
+                continue;
+            uint64_t a = rd64(sp + 32);
+            const uint8_t *o = vmp(a, 48);
+            if (!o || rd32(o) != 16 || !rd64(o + 40))
+                return;
+            uint64_t sb = a + rd64(o + 40);
+            if (range_kind(sb) == RANGE_OBJC_RO)
+                selbase = sb;
+            return;
+        }
+    }
+}
+
 static void load_selbase(void)
 {
     uint32_t moff = rd32(mainhdr + 0x10);
-    if (moff <= 0x1d0)
+    if (moff <= 0x1d0) {
+        load_selbase_v15();
         return;
+    }
     /* ObjCOptimizationHeader; objcOptsSize under-reports it, so don't check it */
     uint64_t oo = rd64(mainhdr + 0x1d0);
     if (!oo)
@@ -2392,6 +2586,45 @@ static void patch_feature_profile(long forced)
         note("featureProfile: not implemented by this image, nothing to patch\n");
 }
 
+/* ---------------------------------------------------------------- Metal ABI */
+
+/* iOS 15 caches end their header here, 16 added the ObjC optimization header */
+static int cache_is_15(void) { return rd32(mainhdr + 0x10) <= 0x1d0; }
+
+/*
+ * The driver reads MTLRenderPassDescriptorPrivate directly. iOS 16 inserted
+ * skipEmptyTilesOnClearEnabled at 0x29, moving isDitherEnabled 0x29 -> 0x2a and
+ * openGLModeEnabled 0x2a -> 0x2b. Without this dithering and GL mode get mixed
+ * up. These are the only byte loads at those offsets in the 15.8 A8/A8X
+ * drivers (two of each, as in tvOS 16.1's own AGXMetalA8).
+ */
+static void fix_metal_abi(const char *ipath)
+{
+    uint8_t *hit[2][2];
+    int n[2] = { 0, 0 };
+    if (!cache_is_15() || !strstr(ipath, "/AGXMetal"))
+        return;
+    int si = sect_by_name("__TEXT", "__text");
+    if (si < 0)
+        die("no __text");
+    uint8_t *o = outp(sects[si].addr, sects[si].size);
+    for (uint64_t k = 0; k + 4 <= sects[si].size; k += 4) {
+        uint32_t q = rd32(o + k), off = (q >> 10) & 0xfff;
+        if ((q & 0xffc00000u) != 0x39400000u || ((q >> 5) & 31) == 31 || (off != 0x29 && off != 0x2a))
+            continue; /* ldrb Wt, [Xn, #off] */
+        int w = off == 0x2a;
+        if (n[w] < 2)
+            hit[w][n[w]] = o + k;
+        n[w]++;
+    }
+    if (n[0] != 2 || n[1] != 2)
+        die("iOS 16 Metal ABI: expected 2+2 render pass flag loads, found %d+%d", n[0], n[1]);
+    for (int w = 0; w < 2; w++)
+        for (int i = 0; i < 2; i++)
+            wr32(hit[w][i], rd32(hit[w][i]) + (1u << 10));
+    note("Metal ABI: iOS 15 driver, 4 render pass flag loads moved to their iOS 16 offsets\n");
+}
+
 /* ---------------------------------------------------------------- linkedit */
 
 static int cmp_fix(const void *a, const void *b)
@@ -2764,7 +2997,7 @@ static void write_output(const char *outpath)
 static void usage(const char *p)
 {
     fprintf(stderr,
-            "usage: %s [-v] [-f] [-i image] [-p profile] <tvOS dyld cache dir> <output AGXMetalA8>\n"
+            "usage: %s [-v] [-f] [-i image] [-p profile] <dyld cache dir> <output>\n"
             "  -i image    image install path (default /System/Library/Extensions/AGXMetalA8.bundle/AGXMetalA8)\n"
             "  -p profile  value for -[AGX*Device featureProfile] (default: tvOS family -> iOS family)\n"
             "  -f          write output even with unresolved references\n"
@@ -2808,6 +3041,7 @@ int main(int argc, char **argv)
     fix_objc();
     fix_unwind();
     patch_feature_profile(profile);
+    fix_metal_abi(ipath);
 
     if (unresolved) {
         note("%d unresolved reference(s)%s\n", unresolved, force ? ", writing anyway (-f)" : "");
