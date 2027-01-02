@@ -176,8 +176,10 @@ static void plan_readonly(struct kernel *src,struct kext_info *ki,struct placeme
         /* Audio super calls load a relocated vtable-header pointer, then
          * index it with an unchanged constant (e.g. header + 0xab0).
          * Fragmenting the header away from its methods breaks that ABI.
-         * Expansion provides room to retain the entire constant image. */
-        if(audio_enabled || camera_enabled || biometric_enabled) {
+         * Expansion provides room to retain the entire constant image.
+         * AppleDPDisplay makes the same calls, in the USB pass. */
+        if(audio_enabled || camera_enabled || biometric_enabled || t7001_enabled ||
+           (panel_enabled && !strcmp(ki->bundle_id,PANEL_ID))) {
             if(p->nro==MAX_RO_PAGES){fprintf(stderr,"Too many RO objects\n");exit(1);}
             /* Only classes whose vtable must grow split it, each right after
              * its vtable and the null entry there (kextport_audioshift.h). */

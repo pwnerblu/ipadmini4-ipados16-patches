@@ -11,6 +11,9 @@
  *
  * Adapted from the user's pasted kextport source. Experimental: cross-major
  * private ABI compatibility is not established by instruction matching.
+ * --t7001 (off by default) ports the A8X platform and GPU drivers from an iPad Air 2
+ * kernel: AppleT7001 (arm-io) and the AppleT7001PMGR methods. See
+ * kextport_t7001.h. The result only boots T7001.
  * Usage: ./bin/kextport-tvos <dst_kernel> <src_kernel> <output|--audit>
  */
 
@@ -250,6 +253,7 @@ static bool expose_retired_text = false;
 static bool audio_enabled;
 static bool camera_enabled;
 static bool biometric_enabled;
+static bool t7001_enabled;
 static int find_gaps(struct kernel *k, const char *segname, uint64_t min_size,
                      struct gap *gaps, int max_gaps)
 {
@@ -895,6 +899,8 @@ struct audio_shift { uint64_t src,dst; unsigned first,by,slots; };
 static struct audio_shift audio_shift;
 struct audio_table { uint64_t vm; unsigned slots; };
 static unsigned audio_shift_tables(struct kernel *src,uint64_t lo,uint64_t hi,struct audio_table *t);
+#define PANEL_ID "com.apple.driver.AppleDPDisplay"
+static bool panel_enabled;
 #include "kextport_ro.h"
 
 /* Cross-build private bindings: compare unique instruction windows in the
@@ -1012,6 +1018,11 @@ static void init_private(struct kernel *src,struct kernel *dst) {
         "com.apple.driver.IOSlaveProcessor","com.apple.iokit.IOHIDFamily",
         "com.apple.iokit.IOReportFamily","com.apple.iokit.CoreAnalyticsFamily",
         "com.apple.driver.AppleSMC"};
+    const char *t7001_extra[]={"com.apple.iokit.IOReportFamily",
+        "com.apple.driver.AppleCycloneErrorHandler","com.apple.driver.ApplePMGR",
+        /* AGXG4G */
+        "com.apple.iokit.IOAcceleratorFamily2","com.apple.iokit.IOSurface",
+        "com.apple.kec.Libm"};
     const char *names[32];unsigned nn=0;
     for(unsigned i=0;i<sizeof(base_names)/sizeof(base_names[0]);i++)names[nn++]=base_names[i];
     if(oscar_enabled)for(unsigned i=0;i<sizeof(oscar_extra)/sizeof(oscar_extra[0]);i++)names[nn++]=oscar_extra[i];
@@ -1020,6 +1031,7 @@ static void init_private(struct kernel *src,struct kernel *dst) {
     if(audio_enabled)for(unsigned i=0;i<sizeof(audio_extra)/sizeof(audio_extra[0]);i++)names[nn++]=audio_extra[i];
     if(biometric_enabled)for(unsigned i=0;i<sizeof(biometric_extra)/sizeof(biometric_extra[0]);i++)names[nn++]=biometric_extra[i];
     if(camera_enabled)for(unsigned i=0;i<sizeof(camera_extra)/sizeof(camera_extra[0]);i++)names[nn++]=camera_extra[i];
+    if(t7001_enabled)for(unsigned i=0;i<sizeof(t7001_extra)/sizeof(t7001_extra[0]);i++)names[nn++]=t7001_extra[i];
     unsigned out=0;
     for(unsigned dep=0;dep<nn;dep++) {
     struct code_image *ac=dependencies[out].code;struct kext_info *ap=dependencies[out].image;
@@ -1047,7 +1059,7 @@ static void init_private(struct kernel *src,struct kernel *dst) {
      * (which never appear in LINKEDIT exports) can still be resolved. The
      * sandbox replacement needs this too — sandbox makes many static calls
      * into private kernel helpers (vnode lookups, MAC framework glue). */
-    if((oscar_enabled || usb_enabled || audio_enabled || camera_enabled || biometric_enabled || sandbox_enabled) && out<32) {
+    if((oscar_enabled || usb_enabled || audio_enabled || camera_enabled || biometric_enabled || sandbox_enabled || t7001_enabled) && out<32) {
     struct dependency *mdep=&dependencies[out];memset(mdep,0,sizeof(*mdep));
     struct kernel *ks[]={src,dst};bool mok=true;
     for(int k=0;k<2 && mok;k++) {
@@ -1900,16 +1912,21 @@ static int reclaim_to_temp(const char *source, char *out_path, size_t cap) {
 #include "kextport_sandboxroom.h"
 #include "kextport_audioshift.h"
 #include "kextport_accessory.h"
+#include "kextport_t7001.h"
+#include "kextport_t7001gpu.h"
 
 /* ---- main ---- */
 
 /* Combined-donor dispatcher. Argv layout:
- *   kextport-tvos <tvos> <mini4_15> <ipad5_16> <output> [--biometric] [--map path]
+ *   kextport-tvos <tvos> <mini4_15> <ipad5_16> <output> [--biometric] [--t7001] [--map path]
  * Runs four passes: mini4 HDQ/Oscar, iPad5 USB (+ optional Sandbox),
  * mini4 embedded audio/codec/amps, then mini4 camera. Camera reuses the
  * storage reserved by the preceding expansion passes.
  * --biometric adds a fifth pass with the mini4 Touch ID drivers and makes the
  * audio pass reserve room for it. Without the flag nothing changes.
+ * --t7001 puts the iPad Air 2 platform pass in front; the D21 donor must then
+ * be the Air 2 kernel. It also adds AppleDPDisplay, the built-in panel's
+ * driver, to the iPad5 pass. Without the flag nothing changes.
  * Scratch intermediates are removed on success or failure. Each pass is a self-invocation of argv[0], so the single-donor
  * code path is used unchanged. */
 static int run_combined(int argc, char **argv) {
@@ -1917,7 +1934,7 @@ static int run_combined(int argc, char **argv) {
     const char *d21_donor = argv[2];
     const char *d22_donor = argv[3];
     const char *out_path  = argv[4];
-    bool sandbox=false, biometric=false;
+    bool sandbox=false, biometric=false, t7001=false, panel=false;
     const char *final_map=NULL;
     for (int i=5; i<argc; i++) {
         if (!strcmp(argv[i],"--oscar")) continue; /* Legacy option; now the default. */
@@ -1926,8 +1943,34 @@ static int run_combined(int argc, char **argv) {
             return 1;
         }
         else if (!strcmp(argv[i],"--biometric")) biometric=true;
+        else if (!strcmp(argv[i],"--t7001")) t7001=true;
+        else if (!strcmp(argv[i],"--panel")) panel=true; /* set by --t7001 below */
         else if (!strcmp(argv[i],"--map") && !final_map && i+1<argc)final_map=argv[++i];
         else { fprintf(stderr,"Unknown combined-mode option: %s\n", argv[i]); return 1; }
+    }
+    if (t7001) {
+        /* Platform pass first, then the usual passes on its output. */
+        char platform[]="/tmp/kextport-tvos-t7001-XXXXXX";
+        int pfd=mkstemp(platform);
+        if(pfd<0){perror("mkstemp");return 1;}
+        close(pfd);
+        if(unlink(platform)){perror("unlink tmp");return 1;}
+        printf("\n=== Platform pass: Air 2/D21 (AppleT7001 + PMGR) ===\n");fflush(stdout);
+        const char *pv[]={argv[0],dst_path,d21_donor,platform,"--t7001",NULL};
+        pid_t pid=fork();
+        if(pid<0){perror("fork");return 1;}
+        if(!pid){execv(argv[0],(char *const *)pv);perror("execv");_exit(127);}
+        int status=0;
+        if(waitpid(pid,&status,0)<0 || !WIFEXITED(status) || WEXITSTATUS(status)) {
+            fprintf(stderr,"T7001 platform pass failed (status %d)\n",status);unlink(platform);return 1;
+        }
+        char **next=calloc((size_t)argc+2,sizeof(*next));int nn=0;
+        if(!next){unlink(platform);return 1;}
+        for(int i=0;i<argc;i++)if(i<5 || (strcmp(argv[i],"--t7001") && strcmp(argv[i],"--panel")))next[nn++]=i==1?platform:argv[i];
+        next[nn++]="--panel";
+        int rc=run_combined(nn,next);
+        free(next);unlink(platform);
+        return rc;
     }
     char tmp3_path[PATH_MAX];
     snprintf(tmp3_path,sizeof(tmp3_path),"/tmp/kextport-tvos-audio-XXXXXX");
@@ -1959,6 +2002,7 @@ static int run_combined(int argc, char **argv) {
     pass2[n2++] = argv[0]; pass2[n2++] = tmp_path;
     pass2[n2++] = d22_donor; pass2[n2++] = tmp2_path;
     pass2[n2++] = "--usb";
+    if (panel) pass2[n2++] = "--panel";
     if (sandbox) pass2[n2++] = "--sandbox";
     pass2[n2++] = NULL;
 
@@ -1976,7 +2020,7 @@ static int run_combined(int argc, char **argv) {
     for (int pass=0; pass<npasses; pass++) {
         const char **pv = pass==0 ? pass1 : pass==1 ? pass2 : pass==2 ? pass3 : pass==3 ? pass4 : pass5;
         printf("\n=== Pass %d/%d: %s donor ===\n", pass+1, npasses,
-               pass==0 ? "mini4/D21 (HDQ + Oscar)" : pass==1 ? "iPad5thgen/D22 (USB)" : pass==2 ? "mini4/D21 (codec + amps + embedded audio)" : pass==3 ? "mini4/D21 (AppleH6CameraInterface)" : "mini4/D21 (Touch ID)");
+               pass==0 ? "mini4/D21 (HDQ + Oscar)" : pass==1 ? panel ? "iPad5thgen/D22 (USB + panel)" : "iPad5thgen/D22 (USB)" : pass==2 ? "mini4/D21 (codec + amps + embedded audio)" : pass==3 ? "mini4/D21 (AppleH6CameraInterface)" : "mini4/D21 (Touch ID)");
         fflush(stdout);
         pid_t pid = fork();
         if (pid < 0) { perror("fork"); unlink(tmp_path); unlink(tmp2_path); unlink(tmp3_path); unlink(tmp4_path); return 1; }
@@ -2017,7 +2061,12 @@ static const struct { const char *bid, *sn; } usb_list[] = {
     { "com.apple.driver.AppleUSBEthernetDevice",        "AppleUSBEthernetDevice" },
     { "com.apple.driver.AppleUSBAudio",                 "AppleUSBAudio" },
     { "com.apple.driver.AppleUSBDeviceAudioController", "AppleUSBDeviceAudioController" },
+    /* --panel only, so it has to stay last. Powers the built-in eDP panel and
+     * trains its link; without it the display does not return from sleep. */
+    { PANEL_ID,                                         "AppleDPDisplay" },
 };
+#define USB_LIST_MAX (sizeof(usb_list)/sizeof(usb_list[0]))
+static unsigned usb_count(void) { return USB_LIST_MAX-(panel_enabled?0:1); }
 
 /* The USB pass gives the largest __PRELINK_DATA gap to read-only payloads and
  * places each __DATA in the others. Returns how much of the largest gap must
@@ -2039,10 +2088,10 @@ static uint64_t usb_writable_reserve(const uint64_t *sizes,int count,const struc
  * kernel grows, so size it from the actual shortfall. The need counts donor
  * headers that are later stripped, which leaves slack for fragmentation. */
 static uint64_t usb_data_growth(struct kernel *src,struct kernel *dst,uint64_t minimum) {
-    uint64_t need=0,pool=0,largest=0,off,max,data[sizeof(usb_list)/sizeof(usb_list[0])]={0};
+    uint64_t need=0,pool=0,largest=0,off,max,data[USB_LIST_MAX]={0};
     char *plist=find_prelink_info(src,&off,&max);
     if(!plist)return minimum;
-    for(unsigned i=0;i<sizeof(usb_list)/sizeof(usb_list[0]);i++) {
+    for(unsigned i=0;i<usb_count();i++) {
         static struct kext_info ki;memset(&ki,0,sizeof(ki));
         if(!find_kext_in_plist(plist,usb_list[i].bid,&ki.load_addr,&ki.size,&ki.source_addr,&ki.kmod_info_addr))
             return minimum; /* reported by the normal donor lookup */
@@ -2060,7 +2109,7 @@ static uint64_t usb_data_growth(struct kernel *src,struct kernel *dst,uint64_t m
     int n=find_gaps(dst,"__PRELINK_DATA",0x40,gaps,MAX_GAPS);
     for(int j=0;j<n;j++)if(gaps[j].size>largest)largest=gaps[j].size;
     pool+=largest;
-    need+=usb_writable_reserve(data,(int)(sizeof(usb_list)/sizeof(usb_list[0])),gaps,n);
+    need+=usb_writable_reserve(data,(int)usb_count(),gaps,n);
     uint64_t growth=minimum;
     while(pool+growth<need)growth+=0x4000;
     printf("USB read-only need: %llu bytes, receiver offers %llu + %llu grown\n",
@@ -2128,7 +2177,7 @@ int main(int argc, char **argv) {
     audio_shift_load();
     const char *binding_path=NULL,*map_path=NULL,*reference_path=NULL;
     bool reclaim_only=false;
-    bool oscar=false, usb=false, sandbox=false, audio=false, camera=false, biometric=false;
+    bool oscar=false, usb=false, sandbox=false, audio=false, camera=false, biometric=false, t7001=false, panel=false;
     if(argc>=4) {
         for(int i=4;i<argc;) {
             if(!strcmp(argv[i],"--reclaim-only") && !reclaim_only){reclaim_only=true;i+=1;continue;}
@@ -2136,7 +2185,9 @@ int main(int argc, char **argv) {
             if(!strcmp(argv[i],"--camera") && !camera){camera=true;i+=1;continue;}
             if(!strcmp(argv[i],"--biometric") && !biometric){biometric=true;i+=1;continue;}
             if(!strcmp(argv[i],"--audio") && !audio){audio=true;i+=1;continue;}
+            if(!strcmp(argv[i],"--t7001") && !t7001){t7001=true;i+=1;continue;}
             if(!strcmp(argv[i],"--usb") && !usb){usb=true;i+=1;continue;}
+            if(!strcmp(argv[i],"--panel") && !panel){panel=true;i+=1;continue;}
             if(!strcmp(argv[i],"--sandbox")){
                 fprintf(stderr,"--sandbox is disabled in this build: native Sandbox.kext replacement has never been validated on hardware. Re-enable in source if you want to experiment.\n");
                 return 1;
@@ -2153,9 +2204,10 @@ int main(int argc, char **argv) {
     bool pointer_audit = argc == 4 && !strcmp(argv[3],"--audit-pointers");
     bool audit = argc == 4 && (!strcmp(argv[3], "--audit") || pointer_audit);
     if (argc != 4) {
-        fprintf(stderr, "Usage: %s <dst_kernel> <src_kernel> <output|--plan|--audit|--audit-pointers> [--reclaim-only] [--oscar] [--audio] [--camera] [--biometric] [--usb] [--sandbox] [--bindings path] [--reference kernel] [--map path]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <dst_kernel> <src_kernel> <output|--plan|--audit|--audit-pointers> [--reclaim-only] [--oscar] [--audio] [--camera] [--biometric] [--usb [--panel]] [--t7001] [--sandbox] [--bindings path] [--reference kernel] [--map path]\n", argv[0]);
         return 1;
     }
+    if(panel && !usb){fprintf(stderr,"--panel is part of the --usb pass\n");return 1;}
     if(reference_path && !camera && !biometric){fprintf(stderr,"--reference is only supported with --camera or --biometric\n");return 1;}
     if(biometric && !reference_path){fprintf(stderr,"--biometric requires --reference <iPadOS donor kernel>\n");return 1;}
     if(camera && !reference_path){fprintf(stderr,"--camera requires --reference <iPadOS donor kernel>\n");return 1;}
@@ -2164,6 +2216,9 @@ int main(int argc, char **argv) {
     }
     if(biometric && (camera || audio || oscar || usb || sandbox || reclaim_only)) {
         fprintf(stderr,"--biometric is a separate mini4 Touch ID pass after camera\n");return 1;
+    }
+    if(t7001 && (biometric || camera || audio || oscar || usb || sandbox || reclaim_only)) {
+        fprintf(stderr,"--t7001 is a separate iPad Air 2 platform pass, before the others\n");return 1;
     }
     if (audio && (oscar || usb || sandbox || reclaim_only)) {
         fprintf(stderr,"--audio is a separate mini4 audio-only pass\n"); return 1;
@@ -2182,13 +2237,15 @@ int main(int argc, char **argv) {
     /* Default both mini 4 grafts together. --oscar remains accepted for older
      * command lines; D22-only invocations must never source Oscar from iPad5. */
     bool d22_flow = usb || sandbox;
-    oscar = !d22_flow && !audio && !camera && !biometric;
+    oscar = !d22_flow && !audio && !camera && !biometric && !t7001;
     camera_enabled = camera;
     biometric_enabled = biometric;
     audio_enabled = audio;
     oscar_enabled = oscar;
     usb_enabled = usb;
+    panel_enabled = panel;
     sandbox_enabled = sandbox;
+    t7001_enabled = t7001;
     /* Exposing retired __TEXT bodies as RO pool recycles space from the six
      * reclaimed bundles. Needed for any D22 graft because the natural pool
      * is too small without it. */
@@ -2199,14 +2256,16 @@ int main(int argc, char **argv) {
      *   (Mike, IDAMInterface, EthernetDevice, Audio, DeviceAudioController);
      *   Sandbox adds 1. HDQ stays off when --usb or --sandbox is in play. */
     int kext_count;
-    if(biometric) {
+    if(t7001) {
+        kext_count = T7001_COUNT;
+    } else if(biometric) {
         kext_count = BIOMETRIC_COUNT;
     } else if(camera) {
         kext_count = 1;
     } else if (audio) {
         kext_count = 8;
     } else if (d22_flow) {
-        kext_count = (usb ? 5 : 0) + (sandbox ? 1 : 0);
+        kext_count = (usb ? (int)usb_count() : 0) + (sandbox ? 1 : 0);
     } else {
         kext_count = oscar ? 2 : 1;
     }
@@ -2293,6 +2352,7 @@ int main(int argc, char **argv) {
             /* explicitly disabled */
         } else {
             uint64_t E = 0x80000;  /* +512 KB __PLK_TEXT_EXEC */
+            if (panel) E += 0x14000; /* AppleDPDisplay: 69 KB of code */
             uint64_t P = 0x40000;  /* +256 KB __PRELINK_TEXT */
             uint64_t D = usb_data_growth(&src,&dst,0x10000); /* at least +64 KB __PRELINK_DATA */
             uint64_t I = 0x10000;  /* +64  KB __PRELINK_INFO */
@@ -2311,6 +2371,14 @@ int main(int argc, char **argv) {
         kc_expand(&dst,0x80000+bio[0],0x40000+(room?strtoull(room,NULL,0):0)+bio[1],0x10000+bio[2],0x10000+bio[3]);
     }
 
+    if (t7001 && !audit) {
+        /* AGXG4G: 280 KiB of code, 110 KiB of constants; its firmware: 117 KiB.
+         * All but the code goes into __PRELINK_DATA. __PRELINK_TEXT only gets
+         * the headers, because the passes that follow expand it again. */
+        printf("kc_expand: reserving A8X GPU driver storage before placement\n");
+        kc_expand(&dst,0x48000,0x4000,0x40000,0x8000);
+    }
+
     /* Camera reuses the preceding audio pass's remaining capacity. Do not
      * expand here: that receiver already has live slide slots in PRELINK_TEXT.
      * The normal allocator rejects insufficient storage before publishing. */
@@ -2322,6 +2390,14 @@ int main(int argc, char **argv) {
     printf("Dst kernel: %zu bytes, %d segments\n", dst.len, dst.nseg);
     printf("Src kernel: %zu bytes, %d segments\n", src.len, src.nseg);
 
+    /* Edits the receiver's own AppleT7000PMGR, so it has to come before the
+     * output copy and the free-space scan. Audit modes leave it out. */
+    if(t7001 && !audit) {
+        init_private(&src,&dst);
+        port_t7001_pmgr(&src,&dst);
+        agx_learn(&src,&dst);
+    }
+
     /* Make output as copy of dst */
     uint8_t *out = malloc(dst.len);
     memcpy(out, dst.data, dst.len);
@@ -2331,7 +2407,7 @@ int main(int argc, char **argv) {
     if (!existing) {
         fprintf(stderr,"Destination missing metadata\n"); return 1;
     }
-    if (!d22_flow && !audio && !camera && !biometric && strstr(existing,"com.apple.driver.AppleHDQGasGaugeControl</string>")) {
+    if (!d22_flow && !audio && !camera && !biometric && !t7001 && strstr(existing,"com.apple.driver.AppleHDQGasGaugeControl</string>")) {
         fprintf(stderr,"Destination already contains AppleHDQGasGaugeControl\n"); return 1;
     }
     /* Find source plist */
@@ -2350,7 +2426,13 @@ int main(int argc, char **argv) {
     };
     struct kext_entry kexts[16];
     unsigned ki_i = 0;
-    if(camera) {
+    if(t7001) {
+        for(unsigned i=0;i<T7001_COUNT;i++) {
+            char *entry=extract_kext_dict(existing,t7001_ids[i]);
+            if(entry){free(entry);fprintf(stderr,"Destination already contains %s\n",t7001_ids[i]);return 1;}
+            kexts[ki_i++]=(struct kext_entry){t7001_ids[i],strrchr(t7001_ids[i],'.')+1,{0}};
+        }
+    } else if(camera) {
         const char *bid="com.apple.driver.AppleH6CameraInterface";
         char *entry=extract_kext_dict(existing,bid);
         if(entry){free(entry);fprintf(stderr,"Destination already contains %s\n",bid);return 1;}
@@ -2377,6 +2459,12 @@ int main(int argc, char **argv) {
         for(unsigned i=0;i<sizeof(audio_ids)/sizeof(audio_ids[0]);i++) {
             char *entry=extract_kext_dict(existing,audio_ids[i]);
             if(entry) {free(entry);fprintf(stderr,"Destination already contains %s\n",audio_ids[i]);return 1;}
+            if(!strcmp(audio_ids[i],"com.apple.driver.AppleCS35L19Amp")) {
+                /* iPad Air 2 kernels do not have this amplifier's driver. */
+                char *donor=extract_kext_dict(src_plist,audio_ids[i]);
+                if(!donor){printf("Donor has no %s; skipping it\n",audio_ids[i]);kext_count--;continue;}
+                free(donor);
+            }
             kexts[ki_i++] = (struct kext_entry){audio_ids[i],strrchr(audio_ids[i],'.')+1,{0}};
         }
     } else if (!d22_flow) {
@@ -2396,7 +2484,7 @@ int main(int argc, char **argv) {
             /* All USB drivers come from this one iPad5thgen donor. Receiver
              * expansion above provides contiguous RX and header capacity for
              * AppleUSBAudio; the controller's dependency is in this batch. */
-            for (unsigned i=0; i<sizeof(usb_list)/sizeof(usb_list[0]); i++) {
+            for (unsigned i=0; i<usb_count(); i++) {
                 char needle[128]; snprintf(needle, sizeof(needle), "<string>%s</string>", usb_list[i].bid);
                 if (strstr(existing, needle)) {
                     fprintf(stderr,"Destination already contains %s\n", usb_list[i].bid); return 1;
@@ -2492,7 +2580,7 @@ int main(int argc, char **argv) {
            n_te, n_pt, n_pd, n_pdc);
 
     if(binding_path)load_bindings(binding_path,&src,&dst);
-    init_private(&src,&dst);
+    if(!t7001 || audit)init_private(&src,&dst);
     if(camera)init_camera_reference(reference_path,&src,&dst);
     if(biometric)init_biometric_reference(reference_path,&src,&dst);
     int64_t arm_delta = 0;
@@ -2571,7 +2659,7 @@ int main(int argc, char **argv) {
     }
     /* Audio/camera extra RO mappings add segment/section commands after RO
      * planning. Reserve a bounded header budget, and enforce it below. */
-    if((audio || camera || biometric) && header_bytes_bound<0x10000)header_bytes_bound=0x10000;
+    if((audio || camera || biometric || t7001) && header_bytes_bound<0x10000)header_bytes_bound=0x10000;
     uint64_t text_vm_max = chain_end + header_bytes_bound;
     struct gap ro_pool[MAX_GAPS*4];int n_ro=0;
     for(int i=0;i<nkconst;i++)ro_pool[n_ro++]=kernel_const[i];
@@ -2585,8 +2673,8 @@ int main(int argc, char **argv) {
      * build_fragmented_header encodes group fileoff as (vmaddr - text_vm[N]),
      * so a group's vmaddr must be >= the largest kext's text_vm to stay
      * non-negative for every kext. */
-    if (d22_flow || audio || camera || biometric || oscar_growth) {
-        for(int i=0;i<n_pt && !oscar_growth;i++) {
+    if (d22_flow || audio || camera || biometric || oscar_growth || t7001) {
+        for(int i=0;i<n_pt && !oscar_growth && !t7001;i++) {
             struct gap g=pt_gaps[i];
             /* Keep header capacity at the front of a newly expanded gap;
              * its remaining tail is safe for every sibling's RO payload. */
@@ -2606,7 +2694,7 @@ int main(int argc, char **argv) {
         if(!audio && !camera && !biometric && biggest>=0 && bsize>=0x1000) {
             /* Leave this gap's front for writable __DATA when needed. */
             uint64_t keep=oscar_growth?oscar_writable:0;
-            if(usb) {
+            if(usb || t7001) {
                 uint64_t sizes[16]={0};
                 for(int i=0;i<kext_count;i++)for(int j=0;j<kexts[i].ki.nseg;j++)
                     if(!strcmp(kexts[i].ki.segs[j].name,"__DATA"))sizes[i]=kexts[i].ki.segs[j].vmsize;
@@ -2737,8 +2825,8 @@ int main(int argc, char **argv) {
         }
         printf("Using compact donor headers; moving strings into read-only data allocations\n");
     }
-    if((audio || camera || biometric) && header_bytes>header_bytes_bound) {
-        fprintf(stderr,"Mini4 header metadata exceeds reserved budget\n");return 1;
+    if((audio || camera || biometric || t7001) && header_bytes>header_bytes_bound) {
+        fprintf(stderr,"Header metadata exceeds reserved budget\n");return 1;
     }
     uint64_t skip=chain_end-header_gap->vmaddr;
     header_gap->vmaddr+=skip;header_gap->fileoff+=skip;header_gap->size-=skip;
@@ -3127,6 +3215,10 @@ int main(int argc, char **argv) {
                                                          dst_kt.prelink_text_base,
                                                          all_new_kaslr + total_new_kaslr);
 
+        if (t7001 && !strcmp(ki->bundle_id,AGX_DONOR_ID))
+            total_new_kaslr += agx_shift(out, &src, &dst, ki, pl, dst_kt.prelink_text_base,
+                                         all_new_kaslr + total_new_kaslr);
+
         /* Fix kmod_info */
         int64_t kmod_fo = -1;
         /* kmod_info is in __DATA, compute its file offset in the output */
@@ -3372,7 +3464,7 @@ int main(int argc, char **argv) {
     }
     /* Allocation and grafting must not invalidate the refreshed retained
      * corecrypto image. Recheck its final bytes before publishing output. */
-    if (usb || oscar || audio || camera || biometric) (void)kcx_fips_validate(&output_view);
+    if (usb || oscar || audio || camera || biometric || t7001) (void)kcx_fips_validate(&output_view);
     /* Write output */
     int outfd = open(argv[3], O_WRONLY|O_CREAT|O_EXCL, 0644);
     if (outfd < 0) { perror(argv[3]); return 1; }
