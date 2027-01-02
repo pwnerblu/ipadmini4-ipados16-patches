@@ -4,11 +4,15 @@
  * Add the iPad mini 4 (J96) AppleMultitouchSPIJ96 codeless-kext
  * registration to a prelinked arm64 kernelcache.
  *
+ * With --air2, adds the iPad Air 2 registration instead. That one is named
+ * J82, not J81: both Air 2 models (J81, J82) have a "multi-touch,j82" node
+ * and use AppleMultitouchSPIJ82. Values are from the 15.8.8 ipad5b kernel.
+ *
  * Supports iOS 15.x and tvOS/iPadOS 16.x kernelcaches.
  *
  * Usage:
  *   cc -O2 -Wall -Wextra -o mtpatch_j96 mtpatch_j96.c
- *   ./mtpatch_j96 [-n] in.raw [out.raw]
+ *   ./mtpatch_j96 [-n] [--air2] in.raw [out.raw]
  *
  * Changes from original:
  *   - J96_KEXT metadata (version, platform, OS, Xcode build) is now copied
@@ -34,6 +38,23 @@
 
 /* Maximum length for each extracted metadata string. */
 #define META_MAX 64
+
+/* What differs between the boards' AppleMultitouchSPI personalities. */
+struct board {
+    const char *name;       /* codeless kext suffix */
+    const char *match;      /* device tree compatible */
+    const char *suffix;     /* default output suffix */
+    const char *fll_mval;
+    const char *merge;      /* mt-merge-personality */
+    const char *extra;      /* additional personality keys */
+};
+static const struct board BOARD_MINI4 = {
+    "J96", "multi-touch,j96", "j96", "0x17c9", "C1F14,4", ""
+};
+static const struct board BOARD_AIR2 = {
+    "J82", "multi-touch,j82", "j82", "0x17b4", "C1F15,2",
+    "<key>touch-size-id</key><integer size=\"64\">0x3</integer>"
+};
 
 static void die(const char *s)
 {
@@ -124,28 +145,30 @@ static int find_kext_entry(const char *b, size_t len,
     return 0;
 }
 
-static int has_j96_entry(const char *info, size_t used)
+static int has_entry(const char *info, size_t used, const struct board *bd)
 {
-    return find_str(info, used,
+    char id[256], path[256];
+    snprintf(id, sizeof(id),
         "<key>CFBundleIdentifier</key>"
-        "<string>com.apple.driver.AppleMultitouchSPIJ96</string>") != NULL
-        &&
-        find_str(info, used,
+        "<string>com.apple.driver.AppleMultitouchSPI%s</string>", bd->name);
+    snprintf(path, sizeof(path),
         "<key>_PrelinkBundlePath</key>"
         "<string>/System/Library/Extensions/"
-        "AppleMultitouchSPI.kext/PlugIns/AppleMultitouchSPIJ96.kext"
-        "</string>") != NULL;
+        "AppleMultitouchSPI.kext/PlugIns/AppleMultitouchSPI%s.kext"
+        "</string>", bd->name);
+    return find_str(info, used, id) != NULL &&
+           find_str(info, used, path) != NULL;
 }
 
 /*
- * Build the J96 top-level kext entry.
+ * Build the top-level kext entry for a board.
  * Metadata fields (version, OS version, Xcode build, etc.) are pulled from
  * the existing AppleMultitouchSPI entry if available; otherwise we fall back
  * to the original 15.8.x defaults so the tool stays usable even on kernels
  * whose plist format doesn't expose these as plain strings.
  */
-static size_t build_j96_kext(char *out, size_t outsz,
-                              const char *spi_entry, size_t spi_entry_len)
+static size_t build_kext(char *out, size_t outsz, const struct board *bd,
+                         const char *spi_entry, size_t spi_entry_len)
 {
     /* Metadata extracted from the existing SPI entry. */
     char ver[META_MAX]      = "5100.27";
@@ -169,23 +192,23 @@ static size_t build_j96_kext(char *out, size_t outsz,
 
     return (size_t)snprintf(out, outsz,
         "<dict>"
-          "<key>CFBundleName</key><string>AppleMultitouchSPIJ96</string>"
+          "<key>CFBundleName</key><string>AppleMultitouchSPI%s</string>"
           "<key>CFBundleVersion</key><string>%s</string>"
           "<key>CFBundleShortVersionString</key><string>%s</string>"
           "<key>CFBundleSupportedPlatforms</key>"
             "<array><string>iPhoneOS</string></array>"
           "<key>_PrelinkExecutableRelativePath</key>"
-            "<string>AppleMultitouchSPIJ96</string>"
+            "<string>AppleMultitouchSPI%s</string>"
           "<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>"
           "<key>CFBundlePackageType</key><string>KEXT</string>"
           "<key>UIRequiredDeviceCapabilities</key>"
             "<array><string>arm64</string></array>"
           "<key>MinimumOSVersion</key><string>%s</string>"
           "<key>CFBundleIdentifier</key>"
-            "<string>com.apple.driver.AppleMultitouchSPIJ96</string>"
+            "<string>com.apple.driver.AppleMultitouchSPI%s</string>"
 
           "<key>IOKitPersonalities</key><dict>"
-            "<key>AppleMultitouchSPI - J96</key><dict>"
+            "<key>AppleMultitouchSPI - %s</key><dict>"
               "<key>IOCFPlugInTypes</key><dict>"
                 "<key>0516B563-B15B-11DA-96EB-0014519758EF</key>"
                 "<string>AppleMultitouchSPI.kext/PlugIns/MultitouchHID.plugin</string>"
@@ -195,7 +218,7 @@ static size_t build_j96_kext(char *out, size_t outsz,
               "<key>IOClass</key><string>AppleMultitouchN1SPI</string>"
               "<key>IOProviderClass</key><string>AppleARMSPIDevice</string>"
               "<key>fll-mval</key>"
-                "<integer size=\"64\">0x17c9</integer>"
+                "<integer size=\"64\">%s</integer>"
               "<key>clk32-clock-enable-addr</key>"
                 "<integer size=\"64\">0x10003518</integer>"
               "<key>fw-execute-addr</key>"
@@ -203,11 +226,11 @@ static size_t build_j96_kext(char *out, size_t outsz,
               "<key>cal-dl-addr</key>"
                 "<integer size=\"64\">0x10009000</integer>"
               "<key>IONameMatch</key><array>"
-                "<string>multi-touch,j96</string>"
+                "<string>%s</string>"
               "</array>"
               "<key>fll-mval-addr</key>"
                 "<integer size=\"64\">0x10003060</integer>"
-              "<key>mt-merge-personality</key><string>C1F14,4</string>"
+              "<key>mt-merge-personality</key><string>%s</string>"
               "<key>reset-deassert-delay</key>"
                 "<integer size=\"64\">0xf</integer>"
               "<key>parser-type</key><integer size=\"64\">0x1</integer>"
@@ -217,6 +240,7 @@ static size_t build_j96_kext(char *out, size_t outsz,
               "<key>parser-options</key><integer size=\"64\">0x10</integer>"
               "<key>clk32-clock-enable-val</key>"
                 "<integer size=\"64\">0x1</integer>"
+              "%s"
             "</dict>"
           "</dict>"
 
@@ -237,30 +261,39 @@ static size_t build_j96_kext(char *out, size_t outsz,
           "<key>UIDeviceFamily</key><array><integer>9</integer></array>"
           "<key>_PrelinkBundlePath</key>"
             "<string>/System/Library/Extensions/AppleMultitouchSPI.kext"
-                    "/PlugIns/AppleMultitouchSPIJ96.kext</string>"
+                    "/PlugIns/AppleMultitouchSPI%s.kext</string>"
           "<key>DTPlatformBuild</key><string>%s</string>"
         "</dict>",
-        ver, ver, min_os, dt_plat, xcode, dt_build);
+        bd->name, ver, ver, bd->name, min_os, bd->name,
+        bd->name, bd->fll_mval, bd->match, bd->merge, bd->extra,
+        dt_plat, xcode, bd->name, dt_build);
 }
 
 int main(int argc, char **argv)
 {
-    int dry = 0, ai = 1;
+    int dry = 0, npos = 0, bad = 0;
+    const char *pos[2] = { NULL, NULL };
+    const struct board *bd = &BOARD_MINI4;
 
-    if (ai < argc && !strcmp(argv[ai], "-n")) { dry = 1; ai++; }
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-n")) dry = 1;
+        else if (!strcmp(argv[i], "--air2")) bd = &BOARD_AIR2;
+        else if (argv[i][0] == '-' || npos == 2) bad = 1;
+        else pos[npos++] = argv[i];
+    }
 
-    if (argc - ai < 1 || argc - ai > 2) {
-        fprintf(stderr, "usage: %s [-n] in.raw [out.raw]\n", argv[0]);
+    if (bad || npos < 1) {
+        fprintf(stderr, "usage: %s [-n] [--air2] in.raw [out.raw]\n", argv[0]);
         return 2;
     }
 
-    const char *inpath = argv[ai];
+    const char *inpath = pos[0];
     char outbuf[4096];
     const char *outpath;
-    if (argc - ai == 2) {
-        outpath = argv[ai + 1];
+    if (npos == 2) {
+        outpath = pos[1];
     } else {
-        snprintf(outbuf, sizeof(outbuf), "%s.j96", inpath);
+        snprintf(outbuf, sizeof(outbuf), "%s.%s", inpath, bd->suffix);
         outpath = outbuf;
     }
 
@@ -312,8 +345,8 @@ int main(int argc, char **argv)
     printf("__PRELINK_INFO: file=0x%zx size=0x%zx used=0x%zx free=%zu\n",
            info_off, info_sz, used, info_sz - used);
 
-    if (has_j96_entry(info, used)) {
-        printf("AppleMultitouchSPIJ96 top-level entry already present.\n");
+    if (has_entry(info, used, bd)) {
+        printf("AppleMultitouchSPI%s top-level entry already present.\n", bd->name);
         free(buf);
         return 0;
     }
@@ -331,34 +364,34 @@ int main(int argc, char **argv)
 
     printf("generic AppleMultitouchSPI entry: 0x%zx..0x%zx\n", es, ee);
 
-    /* Build the J96 entry with metadata from the existing SPI entry. */
-    char j96_buf[8192];
-    size_t add = build_j96_kext(j96_buf, sizeof(j96_buf),
-                                info + es, ee - es);
-    if (add == 0 || add >= sizeof(j96_buf) - 1)
-        die("J96 kext entry too large for internal buffer");
+    /* Build the board entry with metadata from the existing SPI entry. */
+    char entry_buf[8192];
+    size_t add = build_kext(entry_buf, sizeof(entry_buf), bd,
+                            info + es, ee - es);
+    if (add == 0 || add >= sizeof(entry_buf) - 1)
+        die("kext entry too large for internal buffer");
 
-    printf("J96 entry size: %zu bytes; new used: 0x%zx\n",
-           add, used + add);
+    printf("%s entry size: %zu bytes; new used: 0x%zx\n",
+           bd->name, add, used + add);
 
     if (used + add > info_sz)
         die("not enough zero padding in __PRELINK_INFO");
 
     /* Insert immediately after the generic entry. */
     memmove(info + ee + add, info + ee, used - ee);
-    memcpy(info + ee, j96_buf, add);
+    memcpy(info + ee, entry_buf, add);
     memset(info + used + add, 0, info_sz - (used + add));
 
     /* Verify. */
     size_t new_used = used + add;
-    if (!has_j96_entry(info, new_used))
-        die("post-patch verification failed: J96 entry not found");
+    if (!has_entry(info, new_used, bd))
+        die("post-patch verification failed: entry not found");
     if (!find_str(info, new_used, "AppleMultitouchN1SPI") ||
-        !find_str(info, new_used, "multi-touch,j96"))
-        die("post-patch verification failed: J96 personality missing");
+        !find_str(info, new_used, bd->match))
+        die("post-patch verification failed: personality missing");
 
-    printf("Verified top-level AppleMultitouchSPIJ96 entry.\n");
-    printf("Verified AppleMultitouchN1SPI + multi-touch,j96.\n");
+    printf("Verified top-level AppleMultitouchSPI%s entry.\n", bd->name);
+    printf("Verified AppleMultitouchN1SPI + %s.\n", bd->match);
 
     if (dry) {
         printf("Dry run; nothing written.\n");
